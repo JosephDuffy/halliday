@@ -157,7 +157,9 @@ final class HomePanel: VRPanel {
     func tick() {
         let minute = Self.timeFormatter.string(from: Date())
         let timer = ClockModel.shared.timerRunning ? ClockModel.format(ClockModel.shared.timerLeft) : ""
-        if minute != shownMinute || timer != shownTimer { setNeedsDisplay() }
+        // Only the time's band (the date and a timer's chip are in it too): a whole redraw of
+        // Home costs about a frame.
+        if minute != shownMinute || timer != shownTimer { setNeedsDisplay(region: CGRect(x: glass.minX, y: glass.minY, width: glass.width, height: 150)) }
     }
 
     private func activate(_ id: String) {

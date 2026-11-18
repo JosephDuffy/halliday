@@ -203,25 +203,27 @@ enum NightGlass {
         // Symbols are rendered once into a bitmap at the panel's pixel density and kept: configuring
         // and drawing an NSImage symbol takes about a millisecond, and a panel draws a dozen.
         let key = "\(name)|\(size)|\(weight.rawValue)|\(color.description)"
-        let symbol: (image: CGImage, size: CGSize)
-        if let cached = symbolCache[key] {
-            symbol = cached
-        } else {
-            let config = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-            guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else { return }
-            let scale: CGFloat = 2 // VRPanel.pixelsPerDmm
-            let w = Int(ceil(image.size.width * scale)), h = Int(ceil(image.size.height * scale))
-            guard w > 0, h > 0, let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-            let saved = NSGraphicsContext.current
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
-            image.draw(in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)), from: .zero, operation: .sourceOver, fraction: 1)
-            NSGraphicsContext.current = saved
-            guard let made = bitmap.makeImage() else { return }
-            symbol = (made, CGSize(width: CGFloat(w) / scale, height: CGFloat(h) / scale))
-            symbolCache[key] = symbol
+        // A symbol not rendered yet is rendered on a queue of its own (about a millisecond each,
+        // a dozen when a panel first opens: a panel's first draw lost frames on them), and the
+        // panel is drawn again when it is ready (`VRPanel.symbolsArrived`).
+        guard let symbol = symbolCache[key] else {
+            symbolsMissing &+= 1
+            guard !symbolsRendering.contains(key) else { return }
+            symbolsRendering.insert(key)
+            let srgb = color.usingColorSpace(.sRGB)
+            let rgba: [CGFloat] = srgb.map { [$0.redComponent, $0.greenComponent, $0.blueComponent, $0.alphaComponent] } ?? [1, 1, 1, 1]
+            let weightValue = weight.rawValue
+            symbolQueue.async {
+                let made = renderSymbol(name, size: size, weight: NSFont.Weight(weightValue), rgba: rgba)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        symbolsRendering.remove(key)
+                        if let made { symbolCache[key] = made }
+                        VRPanel.symbolsArrived()
+                    }
+                }
+            }
+            return
         }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let r = CGRect(x: (rect.midX - symbol.size.width / 2).rounded(.toNearestOrEven) , y: rect.midY - symbol.size.height / 2,
@@ -232,6 +234,31 @@ enum NightGlass {
         ctx.scaleBy(x: 1, y: -1)
         ctx.draw(symbol.image, in: CGRect(origin: .zero, size: r.size))
         ctx.restoreGState()
+    }
+
+    /// Counts the symbols a draw asked for that weren't rendered yet (main thread).
+    nonisolated(unsafe) static var symbolsMissing = 0
+    nonisolated(unsafe) private static var symbolsRendering: Set<String> = []
+    private static let symbolQueue = DispatchQueue(label: "halliday.symbols", qos: .userInitiated)
+
+    /// A symbol rendered into a bitmap at the panels' pixel density, on any thread (its own
+    /// image and context: AppKit draws off the main thread into a context of the thread's own).
+    nonisolated private static func renderSymbol(_ name: String, size: CGFloat, weight: NSFont.Weight, rgba: [CGFloat]) -> (image: CGImage, size: CGSize)? {
+        let color = NSColor(srgbRed: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba[3])
+        let config = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else { return nil }
+        let scale: CGFloat = 2 // VRPanel.pixelsPerDmm
+        let w = Int(ceil(image.size.width * scale)), h = Int(ceil(image.size.height * scale))
+        guard w > 0, h > 0, let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                                   space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let saved = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
+        image.draw(in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.current = saved
+        guard let made = bitmap.makeImage() else { return nil }
+        return (made, CGSize(width: CGFloat(w) / scale, height: CGFloat(h) / scale))
     }
 
     /// The light label chip (tooltips), centered above `anchorX`, bottom at `bottom`.

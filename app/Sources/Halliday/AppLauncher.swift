@@ -253,6 +253,10 @@ final class AppLauncher: VRPanel {
         return ctx.makeImage()
     }
 
+    // Hover lights only the tile under the pointer (`row`, inside the tile): a change redraws
+    // those tiles, not the whole grid (7 to 11 ms, a frame lost for each app the pointer crossed).
+    override var hoverIsLocal: Bool { true }
+
     override func drawBackground(in ctx: CGContext) {
         drawGlass(ctx, glass, radius: NightGlass.panelRadius, solid: true)
     }

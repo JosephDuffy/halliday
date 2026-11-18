@@ -87,16 +87,32 @@ class VRPanel {
     /// Draws the panel's glass at `rect` (call from `drawBackground`) and tells the renderer where
     /// it is: there the place behind shows blurred, and a soft shadow falls around it.
     func drawGlass(_ ctx: CGContext, _ rect: CGRect, radius: CGFloat, solid: Bool = false) {
-        NightGlass.drawGlass(ctx, rect, radius: radius, solid: solid)
+        if recordingGlass != nil { recordingGlass?.append(GlassPiece(rect: rect, radius: radius, solid: solid)) } else {
+            NightGlass.drawGlass(ctx, rect, radius: radius, solid: solid)
+        }
         declareGlass(rect, radius: radius)
     }
 
     /// Two pieces of glass of the same corner radius (the dock: its clock beside its apps).
     func drawGlass(_ ctx: CGContext, _ first: CGRect, _ second: CGRect, radius: CGFloat) {
-        NightGlass.drawGlass(ctx, first, radius: radius)
-        NightGlass.drawGlass(ctx, second, radius: radius)
+        if recordingGlass != nil {
+            recordingGlass?.append(GlassPiece(rect: first, radius: radius, solid: false))
+            recordingGlass?.append(GlassPiece(rect: second, radius: radius, solid: false))
+        } else {
+            NightGlass.drawGlass(ctx, first, radius: radius)
+            NightGlass.drawGlass(ctx, second, radius: radius)
+        }
         declareGlass(first, radius: min(radius, second.height / 2), second: second)
     }
+
+    /// A piece of glass a background is made of (`drawBackground`), to draw off the main thread.
+    struct GlassPiece: Sendable {
+        let rect: CGRect
+        let radius: CGFloat
+        let solid: Bool
+    }
+    /// While set, `drawGlass` only records what it would draw (and still declares the glass).
+    private var recordingGlass: [GlassPiece]?
 
     /// Tells the renderer where the panel's glass is, for a glass the panel draws itself.
     func declareGlass(_ rect: CGRect?, radius: CGFloat = 0, second: CGRect? = nil) {
@@ -358,8 +374,11 @@ class VRPanel {
     /// Draws the panel. Subclasses override; units are dmm, origin top-left.
     func draw(in ctx: CGContext) {}
 
-    /// Draws what never changes (the glass). Drawn once and kept: filling a large translucent shape
-    /// on every redraw was most of a redraw's cost.
+    /// Draws what never changes: the glass, through `drawGlass` and nothing else. Drawn once and
+    /// kept: filling a large translucent shape on every redraw was most of a redraw's cost. Its
+    /// first drawing is done off the main thread (`prepareBuffers`): CoreGraphics takes about
+    /// 9 ms a million pixels for it, 27 to 42 ms for the large panels, so `drawBackground` is
+    /// called once only to learn its pieces of glass; anything else drawn in it is not kept.
     func drawBackground(in ctx: CGContext) {}
 
     // Redrawing is deferred and reuses everything: a panel is marked dirty and drawn at most once
@@ -370,6 +389,82 @@ class VRPanel {
     nonisolated(unsafe) private var bitmap: UnsafeMutableRawPointer?
     nonisolated(unsafe) private var background: UnsafeMutableRawPointer?
     private var context: CGContext?
+    /// The background (`drawBackground`) is drawn into `background`, once.
+    private var backgroundDrawn = false
+    /// The bitmap and the background's copy are fresh memory, allocated and touched on a queue of
+    /// their own (`prepareBuffers`): a large panel's two are 15 to 20 MB each, and the system
+    /// zeroing every page at their first touch took 30 to 40 ms on the main thread the first
+    /// time a panel opened, four or five of the headset's frames. Meanwhile the panel stays
+    /// marked for drawing, and it fades in once drawn as before.
+    private var preparing = false
+    private static let bufferQueue = DispatchQueue(label: "halliday.panel-buffers", qos: .userInitiated)
+
+    private func prepareBuffers(width w: Int, height h: Int) {
+        guard !preparing else { return }
+        preparing = true
+        let bytes = w * h * 4
+        // The background's pieces of glass, learned now (this also declares them to the renderer).
+        recordingGlass = []
+        if let tiny = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            drawBackground(in: tiny)
+        }
+        let glass = recordingGlass ?? []
+        recordingGlass = nil
+        let scale = Self.pixelsPerDmm
+        Self.bufferQueue.async { [weak self] in
+            // Integers, to cross to the main thread (a raw pointer isn't Sendable).
+            let made = [malloc(bytes), malloc(bytes)].map { p -> UInt in
+                if let p { memset(p, 0, bytes) }
+                return UInt(bitPattern: p)
+            }
+            // The background drawn into the first, and copied into the second.
+            if let b = UnsafeMutableRawPointer(bitPattern: made[0]), let bg = UnsafeMutableRawPointer(bitPattern: made[1]),
+               let ctx = CGContext(data: b, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                ctx.translateBy(x: 0, y: CGFloat(h))
+                ctx.scaleBy(x: scale, y: -scale)
+                for piece in glass { NightGlass.drawGlass(ctx, piece.rect, radius: piece.radius, solid: piece.solid) }
+                memcpy(bg, b, bytes)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let pointers = made.map { UnsafeMutableRawPointer(bitPattern: $0) }
+                    guard let self, self.context == nil else {
+                        pointers.forEach { free($0) }
+                        return
+                    }
+                    self.preparing = false
+                    self.install(bitmap: pointers[0], background: pointers[1], width: w, height: h)
+                    self.backgroundDrawn = self.context != nil
+                    self.setNeedsDisplay()
+                }
+            }
+        }
+    }
+
+    private func install(bitmap b: UnsafeMutableRawPointer?, background bg: UnsafeMutableRawPointer?, width w: Int, height h: Int) {
+        guard let b, let bg else {
+            free(b)
+            free(bg)
+            return
+        }
+        bitmap = b
+        background = bg
+        context = CGContext(data: b, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        context?.translateBy(x: 0, y: CGFloat(h))
+        context?.scaleBy(x: Self.pixelsPerDmm, y: -Self.pixelsPerDmm) // top-left origin, dmm units
+    }
+
+    /// Panels whose last draw lacked a symbol not rendered yet: redrawn when one arrives.
+    private static let waitingForSymbols = NSHashTable<VRPanel>.weakObjects()
+
+    /// A symbol rendered off the main thread is ready (`NightGlass.drawSymbol`).
+    static func symbolsArrived() {
+        for panel in waitingForSymbols.allObjects { panel.setNeedsDisplay() }
+        waitingForSymbols.removeAllObjects()
+    }
     private var texture: MTLTexture?
     /// The texture not in use: a redraw that fades goes into it, and the two swap.
     private var spare: MTLTexture?
@@ -391,7 +486,13 @@ class VRPanel {
             setNeedsDisplay(fade: true)
             return
         }
-        let region = rects.reduce(CGRect.null) { $0.union($1.insetBy(dx: -6, dy: -6)) }
+        setNeedsDisplay(region: rects.reduce(CGRect.null) { $0.union($1.insetBy(dx: -6, dy: -6)) }, fade: true)
+    }
+
+    /// Marks only `region` (dmm) for redrawing, for what changed there alone (a hover inside its
+    /// control, a clock's minute): only that part is drawn and uploaded. A whole redraw already
+    /// due stays whole.
+    func setNeedsDisplay(region: CGRect, fade: Bool = false) {
         if !dirty {
             localOnly = true
             localRegion = region
@@ -399,7 +500,7 @@ class VRPanel {
             localRegion = localRegion.union(region)
         }
         dirty = true
-        fades = true
+        if fade { fades = true }
         Self.live.add(self)
     }
 
@@ -438,6 +539,20 @@ class VRPanel {
     }
 
     private func display(quiet: Bool = false) {
+        let scale = Self.pixelsPerDmm
+        let w = Int(size.width * scale), h = Int(size.height * scale)
+        if context == nil {
+            if quiet {
+                // The benchmark draws now.
+                install(bitmap: calloc(w * h, 4), background: calloc(w * h, 4), width: w, height: h)
+            } else {
+                // Drawn once its memory is ready; it stays marked meanwhile.
+                prepareBuffers(width: w, height: h)
+                dirty = true
+                Self.live.add(self)
+                return
+            }
+        }
         dirty = false
         animates = false
         easing = false
@@ -445,24 +560,24 @@ class VRPanel {
         fades = false
         let started = CACurrentMediaTime()
         lastDisplay = started
-        defer {
-            // A redraw that eats most of a 120 Hz frame is worth knowing about.
-            let ms = (CACurrentMediaTime() - started) * 1000
-            if ms > 6, !quiet { log(String(format: "[ui] slow panel redraw: %@ took %.1f ms", String(describing: type(of: self)), ms)) }
-        }
-        let scale = Self.pixelsPerDmm
-        let w = Int(size.width * scale), h = Int(size.height * scale)
-        if context == nil {
-            bitmap = calloc(w * h, 4)
-            context = CGContext(data: bitmap, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            context?.translateBy(x: 0, y: CGFloat(h))
-            context?.scaleBy(x: scale, y: -scale) // top-left origin, dmm units
-        }
-        guard let ctx = context, let bitmap else { return }
         // A local hover change: only its part of the picture, in pixels (rows from the top).
         var part: (x: Int, y: Int, w: Int, h: Int)?
-        if localOnly, background != nil, texture != nil, !quiet {
+        // Where a redraw's time went, for the log: the background (first draw only), the content,
+        // the upload; and how many symbols it still lacked.
+        var backgroundTime = 0.0, contentStart = started, contentEnd = started
+        var missing = 0
+        defer {
+            // A redraw that eats most of a 120 Hz frame is worth knowing about.
+            let now = CACurrentMediaTime()
+            let ms = (now - started) * 1000
+            if ms > 6, !quiet {
+                log(String(format: "[ui] slow panel redraw: %@ took %.1f ms (%@background %.1f, content %.1f, upload %.1f%@)",
+                           String(describing: type(of: self)), ms, part == nil ? "whole; " : "in part; ", backgroundTime * 1000,
+                           (contentEnd - contentStart) * 1000, (now - contentEnd) * 1000, missing > 0 ? ", \(missing) symbols to come" : ""))
+            }
+        }
+        guard let ctx = context, let bitmap, let background else { return }
+        if localOnly, backgroundDrawn, texture != nil, !quiet {
             let r = localRegion.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
                 .intersection(CGRect(x: 0, y: 0, width: w, height: h))
             if !r.isEmpty { part = (Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)) }
@@ -472,12 +587,15 @@ class VRPanel {
         controls = []
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        if background == nil {
+        let symbolsMissing = NightGlass.symbolsMissing
+        if !backgroundDrawn {
+            let t = CACurrentMediaTime()
             ctx.clear(CGRect(origin: .zero, size: size))
             drawBackground(in: ctx)
-            background = malloc(w * h * 4)
             memcpy(background, bitmap, w * h * 4)
-        } else if let part, let background {
+            backgroundDrawn = true
+            backgroundTime = CACurrentMediaTime() - t
+        } else if let part {
             for row in part.y..<part.y + part.h {
                 let at = (row * w + part.x) * 4
                 memcpy(bitmap + at, background + at, part.w * 4)
@@ -485,6 +603,7 @@ class VRPanel {
         } else {
             memcpy(bitmap, background, w * h * 4)
         }
+        contentStart = CACurrentMediaTime()
         if let part {
             ctx.saveGState()
             ctx.clip(to: CGRect(x: CGFloat(part.x) / scale, y: CGFloat(part.y) / scale, width: CGFloat(part.w) / scale, height: CGFloat(part.h) / scale))
@@ -494,6 +613,10 @@ class VRPanel {
             draw(in: ctx)
         }
         lastEaseTime = CACurrentMediaTime()
+        contentEnd = CACurrentMediaTime()
+        // A symbol drawn for the first time is rendered off the main thread: drawn again when it is.
+        missing = NightGlass.symbolsMissing &- symbolsMissing
+        if missing != 0 { Self.waitingForSymbols.add(self) }
         if Self.showsHitAreas {
             ctx.setStrokeColor(NSColor.systemPink.cgColor)
             ctx.setLineWidth(1)

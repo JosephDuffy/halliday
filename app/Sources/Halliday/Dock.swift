@@ -22,7 +22,14 @@ final class Dock: VRPanel {
     }
 
     var state = State() {
-        didSet { if state != oldValue { setNeedsDisplay() } }
+        didSet {
+            guard state != oldValue else { return }
+            // The clock's minute or a timer's second: only the clock's capsule.
+            var rest = state
+            rest.clock = oldValue.clock
+            rest.timer = oldValue.timer
+            if rest == oldValue { setNeedsDisplay(region: Self.clockRect) } else { setNeedsDisplay() }
+        }
     }
 
     /// Seated distance and angle below eye level (docs: the canvas's System board).
