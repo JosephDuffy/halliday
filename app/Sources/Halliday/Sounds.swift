@@ -32,7 +32,9 @@ enum Sounds {
             guard now - lastHover > 0.07 else { return }
             lastHover = now
         }
+        let wasRunning = engine?.isRunning == true
         guard start(), let buffer = buffers[sound] else { return }
+        FrameTrace.shared.note(wasRunning ? "sound \(sound)" : "sound engine started, then \(sound)")
         let player = players[next]
         next = (next + 1) % players.count
         player.volume = volume

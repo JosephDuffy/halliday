@@ -12,6 +12,12 @@ final class Settings {
     var onGameCropChange: (() -> Void)?
     /// HUD visibility changes never reanchor panels or renegotiate game cameras.
     var onGamePerformanceHUDChange: (() -> Void)?
+    /// Counts the changes: the companion re-renders its settings only when it moved.
+    private(set) var revision = 0
+    private func changed() {
+        revision &+= 1
+        onChange?()
+    }
 
     /// How the space behaves around the user.
     enum Mode: String, CaseIterable {
@@ -25,55 +31,55 @@ final class Settings {
     }
 
     var mode: Mode {
-        didSet { defaults.set(mode.rawValue, forKey: "mode"); onChange?() }
+        didSet { defaults.set(mode.rawValue, forKey: "mode"); changed() }
     }
 
     /// Distance of the arc of panels from the user, in meters.
     static let panelDistanceRange: ClosedRange<Float> = 0.8...3.0
     var panelDistance: Float {
-        didSet { defaults.set(panelDistance, forKey: "panelDistance"); onChange?() }
+        didSet { defaults.set(panelDistance, forKey: "panelDistance"); changed() }
     }
 
     /// How much the environment is dimmed around the panels (0 none … 0.9).
     static let dimmingRange: ClosedRange<Float> = 0...0.9
     var dimming: Float {
-        didSet { defaults.set(dimming, forKey: "dimming"); onChange?() }
+        didSet { defaults.set(dimming, forKey: "dimming"); changed() }
     }
 
     /// Mouse pointer speed in VR (1 = as built; 0.4 … 2.5).
     static let pointerSpeedRange: ClosedRange<Float> = 0.4...2.5
     var pointerSpeed: Float {
-        didSet { defaults.set(pointerSpeed, forKey: "pointerSpeed"); onChange?() }
+        didSet { defaults.set(pointerSpeed, forKey: "pointerSpeed"); changed() }
     }
 
     /// Pages see an Apple Vision Pro (WebXR sites offer their VR features) or a plain Mac.
     var visionIdentity: Bool {
-        didSet { defaults.set(visionIdentity, forKey: "visionIdentity"); onChange?() }
+        didSet { defaults.set(visionIdentity, forKey: "visionIdentity"); changed() }
     }
 
     /// The browser's home page; empty for Halliday's start page (bookmarks and recent pages).
     var homePage: String {
-        didSet { defaults.set(homePage, forKey: "homePage"); onChange?() }
+        didSet { defaults.set(homePage, forKey: "homePage"); changed() }
     }
 
     /// The virtual keyboard opens by itself when a Halliday text field is focused.
     var keyboardAuto: Bool {
-        didSet { defaults.set(keyboardAuto, forKey: "keyboardAuto"); onChange?() }
+        didSet { defaults.set(keyboardAuto, forKey: "keyboardAuto"); changed() }
     }
 
     /// The place the user stands in (see Environments).
     var environment: String {
-        didSet { defaults.set(environment, forKey: "environment"); onChange?() }
+        didSet { defaults.set(environment, forKey: "environment"); changed() }
     }
 
     /// Reduce motion: panels fade without growing, and nothing glides from place to place.
     var reduceMotion: Bool {
-        didSet { defaults.set(reduceMotion, forKey: "reduceMotion"); onChange?() }
+        didSet { defaults.set(reduceMotion, forKey: "reduceMotion"); changed() }
     }
 
     /// Volume of the interface sounds (0 off … 1).
     var soundVolume: Float {
-        didSet { defaults.set(soundVolume, forKey: "soundVolume"); onChange?() }
+        didSet { defaults.set(soundVolume, forKey: "soundVolume"); changed() }
     }
 
     /// Halliday's master volume (0 … 1, half until the user sets it): videos, Quest apps and
@@ -81,18 +87,18 @@ final class Settings {
     /// the Mac can't turn down (the headset's sound over DisplayPort plays at full); there the
     /// Mac's volume keys change it.
     var volume: Float {
-        didSet { defaults.set(volume, forKey: "volume"); onChange?() }
+        didSet { defaults.set(volume, forKey: "volume"); changed() }
     }
 
     /// Relay other apps' system audio into the headset while a VR game is active.
     /// The system's default output and microphone are never changed.
     var gameSystemAudio: Bool {
-        didSet { defaults.set(gameSystemAudio, forKey: "gameSystemAudio"); onChange?() }
+        didSet { defaults.set(gameSystemAudio, forKey: "gameSystemAudio"); changed() }
     }
 
     /// Keep the prior exposure-clock path available as an immediate rollback.
     var senseLEDFeedback: Bool {
-        didSet { defaults.set(senseLEDFeedback, forKey: "senseLEDFeedback"); onChange?() }
+        didSet { defaults.set(senseLEDFeedback, forKey: "senseLEDFeedback"); changed() }
     }
 
     /// Zero retains the Mac's current mode until the user chooses 90 or 120 Hz.
@@ -105,27 +111,27 @@ final class Settings {
     /// command, as Monado and GAV send it.
     static let brightnessRange: ClosedRange<Float> = 0.1...1
     var brightness: Float {
-        didSet { defaults.set(brightness, forKey: "brightness"); onChange?() }
+        didSet { defaults.set(brightness, forKey: "brightness"); changed() }
     }
 
     /// Pixels across one eye for WebXR pages (the render size they are offered; a page may ask
     /// for more or less). Larger is sharper and costs the page more.
     static let vrPageSizes = [1080, 1440, 1800, 2160]
     var vrPageEye: Int {
-        didSet { defaults.set(vrPageEye, forKey: "vrPageEye"); onChange?() }
+        didSet { defaults.set(vrPageEye, forKey: "vrPageEye"); changed() }
     }
 
     /// Non-interactive, head-locked game performance instrument; off by default.
     var gamePerformanceHUD: Bool {
         didSet {
             defaults.set(gamePerformanceHUD, forKey: "gamePerformanceHUD")
-            if let onGamePerformanceHUDChange { onGamePerformanceHUDChange() } else { onChange?() }
+            if let onGamePerformanceHUDChange { revision &+= 1; onGamePerformanceHUDChange() } else { changed() }
         }
     }
 
     /// FSR 1 processes game frames before the headset's lens correction.
     var gameFSREnabled: Bool {
-        didSet { defaults.set(gameFSREnabled, forKey: "gameFSREnabled"); onChange?() }
+        didSet { defaults.set(gameFSREnabled, forKey: "gameFSREnabled"); changed() }
     }
     var gameCropEnabled: Bool {
         didSet { defaults.set(gameCropEnabled, forKey: "gameCropEnabled"); notifyGameCropChange() }
@@ -149,12 +155,12 @@ final class Settings {
         value.isFinite ? min(max(value, gameCropRange.lowerBound), gameCropRange.upperBound) : fallback
     }
     private func notifyGameCropChange() {
-        if let onGameCropChange { onGameCropChange() } else { onChange?() }
+        if let onGameCropChange { revision &+= 1; onGameCropChange() } else { changed() }
     }
 
     /// RCAS sharpening is independent of FSR upscaling and is off by default.
     var gameSharpeningEnabled: Bool {
-        didSet { defaults.set(gameSharpeningEnabled, forKey: "gameSharpeningEnabled"); onChange?() }
+        didSet { defaults.set(gameSharpeningEnabled, forKey: "gameSharpeningEnabled"); changed() }
     }
 
     /// Auto is resolved by the live producer, never persisted as an On/Off decision.
@@ -163,7 +169,7 @@ final class Settings {
             defaults.set(gameHalfFrameRateMode.rawValue, forKey: "gameHalfFrameRateMode")
             // Preserve the old preference for rollback to a pre-Auto build.
             defaults.set(gameHalfFrameRateMode == .on, forKey: "gameHalfFrameRate")
-            onChange?()
+            changed()
         }
     }
     /// Compatibility for older command-line fixtures and callers. New UI uses the mode.
@@ -174,7 +180,7 @@ final class Settings {
 
     /// Optional in-between game frames, used only while the producer is at half rate.
     var gameSpacewarpEnabled: Bool {
-        didSet { defaults.set(gameSpacewarpEnabled, forKey: "gameSpacewarpEnabled"); onChange?() }
+        didSet { defaults.set(gameSpacewarpEnabled, forKey: "gameSpacewarpEnabled"); changed() }
     }
     /// Initial cadence, before Auto has observed an active producer. Framegen being armed
     /// must not override Auto or a deliberate Off selection.
@@ -188,7 +194,7 @@ final class Settings {
 
     /// Native games use Halliday's source-built runtime.
     var nativeOpenXRBackend: NativeOpenXRBackend {
-        didSet { defaults.set(nativeOpenXRBackend.rawValue, forKey: "nativeOpenXRBackend"); onChange?() }
+        didSet { defaults.set(nativeOpenXRBackend.rawValue, forKey: "nativeOpenXRBackend"); changed() }
     }
 
     /// Turning the effect off leaves the chosen cadence in place for live switching.
@@ -203,7 +209,7 @@ final class Settings {
         didSet {
             gameRenderPercent = Self.validGameRenderPercent(gameRenderPercent)
             defaults.set(gameRenderPercent, forKey: "gameRenderPercent")
-            onChange?()
+            changed()
         }
     }
 
@@ -212,7 +218,7 @@ final class Settings {
         didSet {
             gameSharpness = Self.validGameSharpness(gameSharpness)
             defaults.set(gameSharpness, forKey: "gameSharpness")
-            onChange?()
+            changed()
         }
     }
 
@@ -243,7 +249,7 @@ final class Settings {
 
     /// The Windows panel's layout is remembered for each set of apps open together.
     var rememberLayouts: Bool {
-        didSet { defaults.set(rememberLayouts, forKey: "rememberLayouts"); onChange?() }
+        didSet { defaults.set(rememberLayouts, forKey: "rememberLayouts"); changed() }
     }
 
     init(defaults: UserDefaults) {

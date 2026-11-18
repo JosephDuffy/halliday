@@ -144,14 +144,25 @@ final class CompanionModel: ObservableObject {
     var onPrediction: ((Int) -> Void)?
     var onRefreshRate: ((Int) -> Void)?
 
+    /// Everything: what is in memory now, the folders off the main thread.
     func refresh() {
+        refreshStatus()
+        rescan()
+    }
+
+    /// What is in memory (twice a second): the session's state, the frame's figures, the games,
+    /// and whether a setting changed. Each value is published only when it changed, and nothing
+    /// here reads the disk: every publication re-renders the companion on the main thread, which
+    /// also starts the headset's frames. Twice a second, three folder scans and a re-render of
+    /// the whole window (`tick` was bumped every time) cost a refresh of the headset each time,
+    /// a stutter every half second (found with the `[hitch]` lines).
+    func refreshStatus() {
+        // Nobody sees it while the headset is worn and the companion isn't in use, and even a
+        // re-render for a changed figure (the frame rate, every 2 s) cost the headset a refresh:
+        // nothing is published then. It catches up at the next look once the headset is off or
+        // the companion is the key window.
+        if isQuiet?() == true { return }
         if let s = readStatus?(), s != status { status = s }
-        let installed = QuestApps.installed()
-        if installed != apps { apps = installed }
-        let ext = Extensions.installed().map(CompanionExtension.init)
-        if ext != extensions { extensions = ext }
-        let all = Environments.all()
-        if all != places { places = all }
         if let g = readGames?() {
             if g.games != games { games = g.games }
             if g.hasGameHub != hasGameHub { hasGameHub = g.hasGameHub }
@@ -162,7 +173,40 @@ final class CompanionModel: ObservableObject {
             frame = f
             if f.gpuMs > 0 { frameHistory = Array((frameHistory + [f.gpuMs]).suffix(60)) }
         }
-        tick &+= 1
+        // The settings' controls read `Settings.shared` directly: re-rendered when one changed
+        // (here or in VR), not on every look.
+        if Settings.shared.revision != settingsSeen {
+            settingsSeen = Settings.shared.revision
+            tick &+= 1
+        }
+        if CACurrentMediaTime() - lastScan > 3 { rescan() }
+    }
+
+    /// True while nothing should be published (`refreshStatus`).
+    var isQuiet: (() -> Bool)?
+    private var settingsSeen = -1
+    private var scanning = false
+    private var lastScan = 0.0
+
+    /// The folders (the apps installed, the extensions, the places), read on a task of its own;
+    /// what changed is published on the main thread.
+    func rescan() {
+        guard !scanning else { return }
+        scanning = true
+        lastScan = CACurrentMediaTime()
+        Task.detached(priority: .utility) { [weak self] in
+            let installed = QuestApps.installed()
+            let ext = Extensions.installed().map(CompanionExtension.init)
+            let files = Environments.files()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.scanning = false
+                if installed != self.apps { self.apps = installed }
+                if ext != self.extensions { self.extensions = ext }
+                let all = Environments.all(files: files)
+                if all != self.places { self.places = all }
+            }
+        }
     }
 
     func lookForHeadset() {
@@ -262,7 +306,7 @@ final class CompanionWindow: NSObject, NSWindowDelegate {
             let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.window.isVisible, !self.window.isMiniaturized else { return }
-                    self.model.refresh()
+                    self.model.refreshStatus()
                 }
             }
             RunLoop.main.add(t, forMode: .common)

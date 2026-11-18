@@ -1354,7 +1354,8 @@ final class Renderer {
         cb.addCompletedHandler { cb in
             let successful = encoded && cb.status == .completed && cb.gpuEndTime > 0
             if successful && cb.gpuEndTime > cb.gpuStartTime { stats.gpu(cb.gpuEndTime - cb.gpuStartTime) }
-            presenter.completed(ticket, scene: successful ? completedScene.ending(at: cb.gpuEndTime) : nil)
+            presenter.completed(ticket, scene: successful ? completedScene.ending(at: cb.gpuEndTime,
+                gpuTime: cb.gpuEndTime > cb.gpuStartTime ? cb.gpuEndTime - cb.gpuStartTime : 0) : nil)
             sceneCompleted?(successful, cb.gpuEndTime)
         }
         // Real scene first; history/flow preparation follows on the same queue.

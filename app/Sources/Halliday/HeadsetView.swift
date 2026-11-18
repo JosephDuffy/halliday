@@ -379,6 +379,9 @@ final class HeadsetView: NSView {
         var target = Int64((aim ?? targetSeconds + (pacer?.delayAfterLink ?? 0)) * 1e9) + scanoutLookaheadNs
         let t0 = CACurrentMediaTime()
         if aim != nil, let pacer, !pacer.begin() { return }
+        // On the headset (or its stand-in): every refresh missed is logged with why (FrameTrace.swift).
+        let traced = pacer != nil || timer != nil
+        if traced { FrameTrace.shared.begin(now: t0, period: pacer?.period ?? 1 / Double(max(LateLatch.displayHz, 30))) }
         // The headset's orientation is asked for again once the scene is drawn (LateLatch.swift).
         if let tracked = source as? TrackedSource {
             let headset = tracked.headset
@@ -417,6 +420,7 @@ final class HeadsetView: NSView {
                                 angularVelocity: .zero, slamAgeNs: 0, predicted: false)
         let head = source.pose(atHostNs: target) ?? fallback
         renderer.lateTargetNs = target
+        if traced { FrameTrace.shared.part("pose") }
         onFrame?(head)
         if let drawable {
             presented?(drawable)
@@ -424,7 +428,9 @@ final class HeadsetView: NSView {
         } else if !renderer.renderLatched(head: head, calibration: source.calibration, layer: metalLayer, presenting: presented) {
             renderer.gpuDone = nil
             pacer?.leftOut()
+            if traced { FrameTrace.shared.leftOut(at: t0) }
         }
+        if traced { FrameTrace.shared.part("encode") }
         if timer != nil {
             mainThreadTime += CACurrentMediaTime() - t1
             drawableWait += t1 - t0

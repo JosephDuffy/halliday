@@ -506,6 +506,9 @@ class VRPanel {
                 log(String(format: "[ui] %@: draw %.1f ms, upload %.1f ms", name, (drawn - started) * 1000, (CACurrentMediaTime() - drawn) * 1000))
             }
         }
+        if !quiet {
+            FrameTrace.shared.note("\(name) redrawn \(part == nil ? "whole" : "in part")\(fade && layer.presence > 0 ? " with a fade" : "") in \(String(format: "%.1f", (drawn - started) * 1000)) ms")
+        }
         if let part, let old = texture {
             if fade, layer.presence > 0, let other = spare, other.width == w, other.height == h,
                renderer.updateLayerTexture(other, from: old, width: w, bytes: bitmap, part: part) {

@@ -3862,6 +3862,8 @@ if !open, passthroughForVideo {
 
     private var shownFramesPerSecond = 0.0
     private var frameFacts = CompanionFrame()
+    /// The companion publishes nothing (`CompanionModel.isQuiet`); logged when it changes.
+    private var companionQuiet = false
     private var lastFrameFactsAt = 0.0
     private var companionCandidates: [UInt32: WindowManager.Candidate] = [:]
     /// The companion has the Mac's mouse: it is the key window, or the activating click was on it.
@@ -4054,6 +4056,20 @@ if !open, passthroughForVideo {
             m.windowsOpenXRPreview = WindowsOpenXRSupport.enabled
             m.windowsOpenXRBackend = WindowsOpenXRSupport.backend
             m.readStatus = { [weak self] in self?.companionStatus() ?? CompanionStatus() }
+            // The headset is worn and the companion isn't the key window: nobody sees it. (Not
+            // `companionIsFront`, which also counts the last event's window: in a timer that is
+            // whatever was clicked last, often the companion itself.)
+            m.isQuiet = { [weak self] in
+                guard let self else { return false }
+                let worn = self.usb?.headset.status?.worn == true
+                let key = self.companion?.window.isKeyWindow == true
+                let quiet = self.onHeadset && !self.desktopMode && worn && !key
+                if quiet != self.companionQuiet {
+                    self.companionQuiet = quiet
+                    log("[companion] \(quiet ? "quiet: the headset is worn and the companion isn't in use" : "updating (headset worn: \(worn), companion in use: \(key), on the headset: \(self.onHeadset && !self.desktopMode))")")
+                }
+                return quiet
+            }
             m.onRecenter = { [weak self] in self?.recenterUI() }
             m.onPassthrough = { [weak self] in self?.togglePassthrough() }
             m.onInstall = { [weak self] url in self?.installQuestApp(url) }
@@ -4456,10 +4472,14 @@ if !open, passthroughForVideo {
         guard let view, let renderer else { return }
         lastHead = head
         syncControllerDesktopOwnership()
+        let trace = FrameTrace.shared
         updateSense(head: head)
+        trace.part("controllers")
         updateCameras()
         updateAutomaticVRPolicy()
+        trace.part("cameras")
         updatePassthrough()
+        trace.part("passthrough")
         // The eyes are as far apart as the headset's dial says (it was a fixed 64 mm).
         if view.source.name == "headset", let mm = usb?.headset.status?.ipdMm, (50...80).contains(mm), abs(renderer.ipd * 1000 - Float(mm)) > 0.5 {
             renderer.ipd = Float(mm) / 1000
@@ -4492,6 +4512,7 @@ if !open, passthroughForVideo {
                 lastIdlePosePush = CACurrentMediaTime()
             }
         }
+        trace.part("browser")
         // A game: its frames, its overlays over them (Halliday's own panels step aside), its
         // skybox while it loads, its fades.
         // A Quest app (an OpenXR application) draws with the pose as given: it gets the head as
@@ -4528,6 +4549,7 @@ if !open, passthroughForVideo {
             lastGamesRefresh = CACurrentMediaTime()
             if gamesOpen || (GameLibrary.shared.consented && GameLibrary.shared.setsUpNewGames) { GameLibrary.shared.refresh() }
         }
+        trace.part("game")
         // Simulator + immersive page or game: the mouse turns the head and the pointer stays centered.
         let turnsHead = (browser?.xrActive == true || gameActive) && view.source is MouseLook
         if turnsHead != view.mouseTurnsHead {
@@ -4596,12 +4618,15 @@ if !open, passthroughForVideo {
         }
         renderer.setInterfacePointer(menuPointer, direction: pointerWorld, gameActive: gameActive, gameOverlay: overlayPointer)
         updateAppCursor(on: gameActive ? nil : hitLayer, at: head.position + pointerWorld * (landing ?? 1.6))
+        trace.part("interface")
         // Follow the real windows and their menus/popovers (~15 Hz; only asks the window server).
         if CACurrentMediaTime() - lastFrameRefresh > 1.0 / 15 {
             lastFrameRefresh = CACurrentMediaTime()
             windowManager?.refresh()
         }
+        trace.part("windows")
         VRPanel.displayAll() // panels that changed this frame are redrawn once, here
+        trace.part("panels")
         keepCursorOffVirtualDisplay()
         if let line = renderer.stats.report() {
             var xr = ""
@@ -4646,6 +4671,7 @@ if !open, passthroughForVideo {
             lastTitleUpdate = CACurrentMediaTime()
             updateTitle()
         }
+        trace.part("stats")
     }
 
     /// While a window is in use, the cursor its app asks for (a text beam over text, a hand over a

@@ -16,8 +16,10 @@ final class IndependentLensPresenter: @unchecked Sendable {
         var trackingGeneration: UInt64 = 0
         var predictionGuard: GameSpacewarp.PredictionGuard? = nil
         var imagePresented: (@Sendable (UInt64, Bool, Double, UInt64) -> Void)? = nil
-        func ending(at time: Double) -> Scene {
-            var value = self; value.ended = time
+        /// The scene's own GPU time (s), for FrameTrace's account of the frames before a hitch.
+        var gpuTime: Double = 0
+        func ending(at time: Double, gpuTime: Double = 0) -> Scene {
+            var value = self; value.ended = time; value.gpuTime = gpuTime
             if let predictionGuard, predictionGuard.sequence == nativeSequence,
                !predictionGuard.hasPredictionAfterGPUCompletion { value.generated = false }
             return value
@@ -146,8 +148,11 @@ final class IndependentLensPresenter: @unchecked Sendable {
             mailbox.finishRead(work.lease)
             if cb.status == .completed {
                 telemetry.gpu(timing, startNs: Int64(cb.gpuStartTime * 1e9), endNs: Int64(cb.gpuEndTime * 1e9))
-                work.request.completed(cb.gpuEndTime,
-                    cb.gpuEndTime > cb.gpuStartTime ? cb.gpuEndTime - cb.gpuStartTime : 0)
+                let lensTime = cb.gpuEndTime > cb.gpuStartTime ? cb.gpuEndTime - cb.gpuStartTime : 0
+                work.request.completed(cb.gpuEndTime, lensTime)
+                FrameTrace.shared.drawn(scene: work.scene.gpuTime,
+                                        queued: work.scene.ended > 0 ? max(0, began - work.scene.ended) : 0,
+                                        drawable: now - began, lens: lensTime)
             }
             kick()
         }

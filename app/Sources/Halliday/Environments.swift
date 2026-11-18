@@ -45,16 +45,24 @@ final class Environments {
     ]
 
     /// Where the user's own 360° images go.
-    static let folder: URL = {
+    nonisolated static let folder: URL = {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("\(RuntimePaths.folderName)/Environments")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
 
+    /// The files in the folder: the one part of `all()` that reads the disk, so any thread may
+    /// (the companion lists them off the main thread).
+    nonisolated static func files() -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+    }
+
     /// The built-in places, then the images in the folder (by name).
-    static func all() -> [Place] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+    static func all() -> [Place] { all(files: files()) }
+
+    /// The same, from the folder's files already listed.
+    static func all(files: [URL]) -> [Place] {
         // 3D scenes: drawn as real geometry (Scene3D) in the dark of Focus.
         let scenes = files.filter { Self.sceneExtensions.contains($0.pathExtension.lowercased()) }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
