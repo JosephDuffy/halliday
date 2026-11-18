@@ -20,6 +20,8 @@ struct LensWarp {
     /// xyz: how the head turns (rad/s, its own axes); w: how long the panel takes from its top
     /// row to its bottom one (s). The lens pass turns each row for the moment it lights.
     var scan: SIMD4<Float> = .zero
+    /// x: 1 when the eye pictures are lens-shaped (`Renderer.eyeShaped`).
+    var shape: SIMD4<Float> = .zero
 }
 
 final class LateLatch: @unchecked Sendable {

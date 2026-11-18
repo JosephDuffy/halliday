@@ -55,6 +55,7 @@ struct SceneUniforms {
     var projFromWorldOther: simd_float4x4
     /// w < 0 retains the common-camera desktop fallback.
     var projShiftOther: SIMD4<Float>
+    var eyeShape: SIMD4<Float>
 }
 
 /// Halliday's pointer beam (Night Glass "saber"): from `start` to `end`, landing on a surface or
@@ -709,6 +710,11 @@ final class Renderer {
     /// The user's own dimming of the environment (Settings); the stronger of the two applies.
     var baseDimming: Float = 0
     var distortionEnabled = true
+    /// The headset's eye pictures are lens-shaped (`eye_tangent` in the shaders, ROADMAP W19.13):
+    /// spread evenly in angle, not over the image plane. Only through the lens pass (the scene
+    /// read back by it); `--even-eyes` for the even grid.
+    var eyeShaped: Bool { !Self.evenEyes && distortionEnabled && meshes.count == 2 }
+    private static let evenEyes = CommandLine.arguments.contains("--even-eyes")
     /// The depth an immersive page's scene is taken to be at when the head moved after a frame was
     /// rendered (positional reprojection without the page's depth): near enough for the objects
     /// people look at in VR pages, far enough that a distant background barely swims.
@@ -985,7 +991,8 @@ final class Renderer {
             seeFishLeft: Self.fisheyeMatrix(0), seeFishRight: Self.fisheyeMatrix(1),
             seeFish: SIMD4(cameraFisheyes && Self.fisheyes.count > 1 ? 1 : 0, Self.fisheyes.first?.k2 ?? 0, Self.fisheyes.dropFirst().first?.k2 ?? 0, 0),
             projFromWorldOther: submittedOther.map { simd_float4x4($0.orientation.inverse) } ?? matrix_identity_float4x4,
-            projShiftOther: submittedOther.map { SIMD4(projectionOrigin - $0.position, Self.reprojectionDepth) } ?? SIMD4(0, 0, 0, -1))
+            projShiftOther: submittedOther.map { SIMD4(projectionOrigin - $0.position, Self.reprojectionDepth) } ?? SIMD4(0, 0, 0, -1),
+            eyeShape: SIMD4(desktop == nil && eyeShaped ? 1 : 0, 0, 0, 0))
     }
 
     // --- Passthrough (ROADMAP W11 E.4) ---
@@ -1059,7 +1066,8 @@ final class Renderer {
         // 2. Distortion into the output.
         let lens = Lens(queue: queue, pipeline: distortPipeline, passthrough: passthroughPipeline, sampler: sampler,
                         meshes: desktop == nil && distortionEnabled && meshes.count == 2 ? meshes : nil,
-                        hud: desktop == nil ? performanceHUD.image : nil, ipd: ipd)
+                        hud: desktop == nil ? performanceHUD.image : nil, ipd: ipd,
+                        shaped: desktop == nil && eyeShaped)
         let lensEncoded = lens.encode(into: cb, target: target, scene: sceneTexture, warp: LateLatch.noTurn)
         let stats = self.stats
         let done = gpuDone
@@ -1348,7 +1356,7 @@ final class Renderer {
         gpuDone = nil // physical pulses own their fresh completion identity
         let lens = Lens(queue: lensCommandQueue ?? queue, pipeline: distortPipeline,
                         passthrough: passthroughPipeline, sampler: sampler, meshes: meshes,
-                        hud: performanceHUD.image, ipd: ipd)
+                        hud: performanceHUD.image, ipd: ipd, shaped: eyeShaped)
         let epoch = presentationClock.epoch, latch = lateLatch, feedback = displayPulseFeedback
         presenter.configureRefresh(displayPulseDriver, offsetNs: displayPulseOffsetNs, epoch: epoch,
             output: output ?? .init(layer: layer, presenting: nil), lens: lens, latch: latch, pose: pose,
@@ -1413,6 +1421,8 @@ final class Renderer {
         let meshes: [(vertices: MTLBuffer, indices: MTLBuffer, count: Int)]?
         var hud: PerformanceHUD.Image? = nil
         var ipd: Float = 0.063
+        /// The scene's eye pictures are lens-shaped (as the scene pass drew them).
+        var shaped = false
 
         @discardableResult
         func encode(into cb: MTLCommandBuffer, target: MTLTexture, scene: MTLTexture, warp: LensWarp) -> Bool {
@@ -1431,6 +1441,7 @@ final class Renderer {
             if let meshes {
                 enc.setRenderPipelineState(pipeline)
                 var w = warp
+                w.shape.x = shaped ? 1 : 0
                 enc.setVertexBytes(&w, length: MemoryLayout<LensWarp>.stride, index: 2)
                 for (i, mesh) in meshes.enumerated() {
                     var eye = Float(i)

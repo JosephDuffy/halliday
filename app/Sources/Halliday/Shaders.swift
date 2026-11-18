@@ -53,7 +53,25 @@ struct SceneUniforms {
     float4 seeFish;          // x: 1 = the picture is the two fisheyes one above the other (BC4); y, z: k2 left, right
     float4x4 projFromWorldOther;
     float4 projShiftOther;   // w < 0: legacy desktop fallback uses the common camera
+    float4 eyeShape;         // x: 1 = the eye picture is lens-shaped (`eye_tangent`), 0 = an even grid of the image plane
 };
+
+// The eye picture's shape (ROADMAP W19.13). An even grid of the image plane spends its pixels
+// where the lens shows least: over the headset's 105°, 14 to 15 a degree in the middle and 35 at
+// 50° out. Lens-shaped, a picture's columns and rows are spread evenly in angle instead (22 a
+// degree everywhere for 2304 over 105°): the middle as sharp as the panel shows it, for as many
+// pixels. `s` is a point of an eye's picture (0..1, top left), `t` its tangents (left, right, up,
+// down); `eye_tangent` gives the image-plane point it shows, `eye_point` the way back.
+static float2 eye_tangent(float2 s, float4 t, float shaped) {
+    if (shaped < 0.5) return float2(mix(t.x, t.y, s.x), mix(t.z, t.w, s.y));
+    return float2(tan(mix(atan(t.x), atan(t.y), s.x)), tan(mix(atan(t.z), atan(t.w), s.y)));
+}
+
+static float2 eye_point(float2 p, float4 t, float shaped) {
+    if (shaped < 0.5) return float2((p.x - t.x) / (t.y - t.x), (p.y - t.z) / (t.w - t.z));
+    float2 from = atan(float2(t.x, t.z)), to = atan(float2(t.y, t.w));
+    return (atan(p) - from) / (to - from);
+}
 
 // The room as this eye's own bottom camera saw it, for the ray `d`: the picture holds the left
 // camera then the right, each square, rectified (a pinhole: tracking/stereo.rs). Turned with the
@@ -810,8 +828,11 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                          array<texture2d<float>, OPENXR_MAX_PANELS> xrTextures [[texture(55)]],
                          array<texture2d<float>, OPENXR_MAX_PANELS> xrSRGBTextures [[texture(63)]],
                          sampler smp [[sampler(0)]]) {
-    float tx = mix(u.tanLRUD.x, u.tanLRUD.y, in.uv.x);
-    float ty = mix(u.tanLRUD.z, u.tanLRUD.w, in.uv.y);
+    float2 planar = eye_tangent(in.uv, u.tanLRUD, u.eyeShape.x);
+    float tx = planar.x, ty = planar.y;
+    // The angle one pixel spans (in the middle of an even grid; everywhere when lens-shaped).
+    float pixelAngle = u.eyeShape.x > 0.5 ? (atan(u.tanLRUD.y) - atan(u.tanLRUD.x)) / u.params.y
+                                          : (u.tanLRUD.y - u.tanLRUD.x) / u.params.y;
     float3x3 rot = float3x3(u.rotation[0].xyz, u.rotation[1].xyz, u.rotation[2].xyz);
     float3 d = normalize(rot * float3(tx, ty, -1.0));
     float3 o = u.eyePosition.xyz;
@@ -1064,7 +1085,7 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
             float lat = asin(clamp(d.y, -1.0, 1.0));
             float2 euv = float2(fract(0.5 + lon / (2.0 * M_PI_F)), 0.5 - lat / M_PI_F);
             float texelAngle = 2.0 * M_PI_F / float(envTexture.get_width());
-            float elod = clamp(log2(max(((u.tanLRUD.y - u.tanLRUD.x) / u.params.y) / texelAngle, 1.0)), 0.0, 6.0);
+            float elod = clamp(log2(max(pixelAngle / texelAngle, 1.0)), 0.0, 6.0);
             color = envTexture.sample(smp, euv, level(elod)).rgb;
         } else color = sky(d);
         if (place != 0) tHit = tGround;
@@ -1073,7 +1094,14 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
 
     // Geometry (a 3D place): where its surface is nearer than the environment, it shows instead.
     if (u.projFlags.z > 0.5 && !surround) {
+        // The geometry is drawn on the image plane's even grid (rasterized): read where this
+        // pixel's ray falls on it.
         uint2 pix = uint2(in.position.xy);
+        if (u.eyeShape.x > 0.5) {
+            float size = u.params.y;
+            float2 at = eye_point(planar, u.tanLRUD, 0.0) * size;
+            pix = uint2(clamp(at, 0.0, size - 1.0) + float2(floor(in.position.x / size) * size, 0.0));
+        }
         float md = meshDistance.read(pix).r;
         if (md > 0.0 && md < tHit) {
             color = meshColor.read(pix).rgb * u.saberParams.w;
@@ -1134,7 +1162,6 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
     // Quad layers: rectangles in their local xy plane, facing +z, centered on the origin. They come
     // sorted far to near and blend in that order (textures are premultiplied), so see-through
     // panels show what is behind them. tSurface: the nearest solid surface, for the saber.
-    float pixelAngle = (u.tanLRUD.y - u.tanLRUD.x) / u.params.y;
     float tSurface = tHit;
     float covered = 0.0; // how much of this pixel the layers so far have covered
     // Over an immersive page nothing is drawn; over a game, its own overlays are, or Halliday's
@@ -1432,6 +1459,7 @@ struct DistortOut {
     float2 lensB;
     float eye [[flat]];
     float4 tangents [[flat]];
+    float shaped [[flat]];
 };
 
 // Late latching (LateLatch.swift): the turn from the view shown to the view the eye texture was
@@ -1441,10 +1469,12 @@ struct LensWarp {
     float4 tanLeft;
     float4 tanRight;
     float4 scan; // xyz: how the head turns (rad/s, its own axes); w: how long the panel takes from its top row to its bottom one (s)
+    float4 shape; // x: 1 = the eye pictures are lens-shaped (`eye_point`)
 };
 
-// A point of the eye texture (0..1, top left) seen from the late orientation: its direction in
-// the eye's frame, turned into the rendered view's, and back to the texture.
+// A point of the image plane's even grid (0..1, top left) seen from the late orientation: its
+// direction in the eye's frame, turned into the rendered view's, and back to the grid (the
+// fragment shader then finds it in the eye picture, `eye_point`).
 // `turn`: how far the head has turned on (rad, its own axes) when this row of the panel lights:
 // the panel lights its rows from top to bottom over most of a refresh, and the pose is for the
 // middle one, so with the head turning the top showed where the head had been and the bottom
@@ -1471,6 +1501,7 @@ vertex DistortOut distort_vs(uint vid [[vertex_id]],
     o.uvB = warped(v.uvB, warp.rotation, t, turn);
     o.lensR = v.uvR; o.lensG = v.uvG; o.lensB = v.uvB;
     o.eye = eye; o.tangents = t;
+    o.shaped = warp.shape.x;
     return o;
 }
 
@@ -1487,10 +1518,16 @@ static float4 performanceHUD(texture2d<float> hud, sampler s, float2 lens, float
 }
 
 static float channel(texture2d<float> tex, sampler s, float2 uv, float2 lens, float eye, int c,
-                     texture2d<float> hud, float4 tangents, constant float4 *overlay) {
+                     texture2d<float> hud, float4 tangents, constant float4 *overlay, float shaped) {
     // Keep the sample centre inside this eye's texel centres. Gradient sampling
     // is evaluated before the lens mask; implicit derivatives after a divergent
     // early return are undefined for partially covered fragment quads.
+    // A lens-shaped eye picture (`eye_tangent`): the point of the image plane is taken to its
+    // place in that picture first, so the gradients below are the converted point's own.
+    if (shaped > 0.5) {
+        uv = clamp(uv, 0.0, 1.0);
+        uv = eye_point(float2(mix(tangents.x, tangents.y, uv.x), mix(tangents.z, tangents.w, uv.y)), tangents, 1.0);
+    }
     float2 halfTexel = float2(1.0 / float(tex.get_width()), 0.5 / float(tex.get_height()));
     uv = clamp(uv, halfTexel, 1.0 - halfTexel);
     float2 sbs = float2((eye + uv.x) * 0.5, uv.y);
@@ -1515,9 +1552,9 @@ fragment float4 distort_fs(DistortOut in [[stage_in]],
                            texture2d<float> hud [[texture(1)]],
                            constant float4 *overlay [[buffer(0)]],
                            sampler smp [[sampler(0)]]) {
-    return float4(channel(eyes, smp, in.uvR, in.lensR, in.eye, 0, hud, in.tangents, overlay),
-                  channel(eyes, smp, in.uvG, in.lensG, in.eye, 1, hud, in.tangents, overlay),
-                  channel(eyes, smp, in.uvB, in.lensB, in.eye, 2, hud, in.tangents, overlay), 1.0);
+    return float4(channel(eyes, smp, in.uvR, in.lensR, in.eye, 0, hud, in.tangents, overlay, in.shaped),
+                  channel(eyes, smp, in.uvG, in.lensG, in.eye, 1, hud, in.tangents, overlay, in.shaped),
+                  channel(eyes, smp, in.uvB, in.lensB, in.eye, 2, hud, in.tangents, overlay, in.shaped), 1.0);
 }
 
 // --- Video: YUV (biplanar 4:2:0) to RGB, into a texture the scene samples ---
