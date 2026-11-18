@@ -45,7 +45,10 @@ final class VirtualDisplay {
         self.size = size
     }
 
-    static let refreshRate: Double = 120
+    static let refreshRate: Double = {
+        let a = CommandLine.arguments
+        return a.firstIndex(of: "--virtual-display-hz").flatMap { $0 + 1 < a.count ? Double(a[$0 + 1]) : nil } ?? 120
+    }()
 
     /// The refresh rate macOS runs the display at (0 if unknown).
     var actualRefreshRate: Double { CGDisplayCopyDisplayMode(displayID)?.refreshRate ?? 0 }

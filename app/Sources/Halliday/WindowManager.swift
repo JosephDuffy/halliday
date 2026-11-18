@@ -50,8 +50,17 @@ final class MacWindow {
     var lastCapture = 0.0
     /// A capture of its own is being started.
     var captureStarting = false
-    /// When it stopped being overlapped by another VR window (its own capture ends a moment later).
+    /// When its own capture stopped being needed (not overlapped, not busy; it ends a moment later).
     var notOverlappedSince: Double?
+    /// When its picture last changed: from the display's capture while it shows its region of it,
+    /// from its own capture's frames once it has one. A window that keeps changing (a page with
+    /// something moving) gets a capture of its own (`WindowManager.updateOwnCaptures`).
+    var changedAt: [Double] = []
+    /// Its own capture ended: it shows its region of the display's capture from that capture's next
+    /// frame on (the display's stream may have been idle, its last picture old).
+    var awaitingDisplay = false
+    /// Its own capture is kept for changes too, not only for being overlapped.
+    var busy: Bool { changedAt.count >= 8 }
 
     func stopCapture() {
         stream?.stop()
@@ -505,7 +514,9 @@ final class WindowManager {
         let stream = CaptureStream(name: "virtual display")
         do {
             let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-            try await stream.start(filter: filter, width: Int(display.size.width * 2), height: Int(display.size.height * 2))
+            // 60 fps: no more are copied (`updateTexture`), and each one the window server makes is
+            // the whole display.
+            try await stream.start(filter: filter, width: Int(display.size.width * 2), height: Int(display.size.height * 2), fps: 60)
         } catch {
             log("[windows] can't capture the virtual display: \(error.localizedDescription)")
             return false
@@ -519,18 +530,40 @@ final class WindowManager {
     /// window costs about a millisecond of GPU time each, mostly the window server's, however few
     /// frames it delivers. The others show their part of the display's capture. A stream ends a
     /// couple of seconds after its window stops being overlapped. Called at each refresh.
+    ///
+    /// A window that keeps changing gets one too, overlapped or not: shown from the display's
+    /// capture, every change of it, however small, copied the whole display for the GPU (18.7
+    /// million pixels and their mipmaps, up to 60 times a second; a page with something moving
+    /// cost the headset a frame in ten), where its own capture is its own pixels only. Its
+    /// changes are the display capture's changed rectangles that fall on it, at each look (15 a
+    /// second): in 8 looks of the last second, it is busy.
     private func updateOwnCaptures() {
         guard !Self.sharedCaptureOnly else { return }
         let now = CACurrentMediaTime()
+        let changes = displayStream?.takeChanges() ?? []
+        let bounds = display?.bounds
         for w in windows {
+            if w.stream == nil, let b = bounds, b.width > 0, b.height > 0 {
+                // Well inside the window: its edges and shadow change as it is placed or moved.
+                let inside = w.frame.insetBy(dx: min(24, w.frame.width / 4), dy: min(24, w.frame.height / 4))
+                let r = CGRect(x: (inside.minX - b.minX) / b.width, y: (inside.minY - b.minY) / b.height,
+                               width: inside.width / b.width, height: inside.height / b.height)
+                if changes.contains(where: { $0.intersects(r) }) { w.changedAt.append(now) }
+            }
+            w.changedAt.removeAll { now - $0 > 1 }
             let overlapped = windows.contains { $0 !== w && !$0.hidden && $0.frame.intersection(w.frame).width > 1 && $0.frame.intersection(w.frame).height > 1 }
-            if overlapped {
+            if overlapped || w.busy {
                 w.notOverlappedSince = nil
-                if w.stream == nil, !w.captureStarting { startWindowCapture(w) }
+                if w.stream == nil, !w.captureStarting {
+                    if !overlapped { log("[windows] \(w.appName): a capture of its own (its picture keeps changing)") }
+                    startWindowCapture(w)
+                }
             } else if w.stream != nil {
                 let since = w.notOverlappedSince ?? now
                 w.notOverlappedSince = since
-                if now - since > 2 { stopOwnCapture(w) }
+                // A busy window's own capture is kept a while after it quiets down: a page that
+                // moves now and then would otherwise start and stop one each time.
+                if now - since > (w.hasOwnPicture ? 10 : 2) { stopOwnCapture(w) }
             }
         }
     }
@@ -538,13 +571,13 @@ final class WindowManager {
     /// Back to the window's part of the display's capture.
     private func stopOwnCapture(_ w: MacWindow) {
         w.stopCapture()
-        w.picture = nil
         w.notOverlappedSince = nil
-        guard w.hasOwnPicture else { return }
+        guard w.hasOwnPicture else { w.picture = nil; return }
         w.hasOwnPicture = false
-        if let texture = displayTexture?.texture { w.layer.texture = texture }
-        setRegion(of: w.layer, to: w.frame)
-        log("[windows] \(w.appName): shown from the display's capture (nothing overlaps it)")
+        // Its last own picture stays until the display's capture sends a new one (`updateTexture`).
+        w.awaitingDisplay = true
+        displayStream?.setIdle(false)
+        log("[windows] \(w.appName): shown from the display's capture (nothing overlaps it, and it is still)")
     }
 
     /// Starts window `mw`'s own capture (in the background; the window shows its region of the
@@ -635,12 +668,15 @@ final class WindowManager {
             guard let stream = w.stream, let target = w.picture, due(w.lastCapture, turn: index),
                   let frame = stream.takeNewFrameAndContent() else { continue }
             w.lastCapture = now
+            // Changes counted once per look (15 a second), as from the display's capture.
+            if now - (w.changedAt.last ?? 0) > 1.0 / 15 { w.changedAt.append(now) }
             captureCount += 1
             captureMegapixels += Double(CVPixelBufferGetWidth(frame.pixels) * CVPixelBufferGetHeight(frame.pixels)) / 1e6
             if blit == nil { blit = cb.makeBlitCommandEncoder() }
             guard let blit, target.encodeUpdate(from: frame.pixels, into: cb, blit: blit), let texture = target.texture else { continue }
             if !w.hasOwnPicture {
                 w.hasOwnPicture = true
+                w.awaitingDisplay = false
                 w.layer.textureWidthOverride = nil
                 log("[windows] \(w.appName): shown from its own capture")
             }
@@ -656,8 +692,12 @@ final class WindowManager {
         blit?.endEncoding() // before the display's copy below, which opens a pass of its own
         // The virtual display's capture is only copied while something shows a region of it (a
         // frame that arrives meanwhile waits: the next popup starts from the newest one).
-        guard !popups.isEmpty || windows.contains(where: { !$0.hasOwnPicture }), due(lastDisplayCapture, turn: 1),
+        let displayNeeded = !popups.isEmpty || capturesEveryFrame || windows.contains(where: { !$0.hasOwnPicture })
+        displayStream?.setIdle(!displayNeeded)
+        guard displayNeeded, due(lastDisplayCapture, turn: 1),
               let stream = displayStream, let target = displayTexture, let pixels = stream.takeNewFrame() else { return }
+        // An idle stream's small frames are never shown; nor is one made before it woke.
+        guard !stream.idle, CVPixelBufferGetWidth(pixels) == stream.full.width else { return }
         lastDisplayCapture = now
         captureCount += 1
         captureMegapixels += Double(CVPixelBufferGetWidth(pixels) * CVPixelBufferGetHeight(pixels)) / 1e6
@@ -665,13 +705,21 @@ final class WindowManager {
         if let bounds = display?.bounds {
             onFrameCaptured?(pixels, bounds, texture, nil, CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels)))
         }
-        for w in windows where !w.hasOwnPicture { w.layer.texture = texture }
+        for w in windows where !w.hasOwnPicture {
+            w.layer.texture = texture
+            if w.awaitingDisplay {
+                w.awaitingDisplay = false
+                w.picture = nil
+                setRegion(of: w.layer, to: w.frame)
+            }
+        }
         for p in popups { p.layer.texture = texture }
     }
 
     /// Points window `w`'s layer at its picture: its region of the virtual display's capture, until
     /// it has a capture of its own.
     private func setRegion(of w: MacWindow) {
+        if w.awaitingDisplay { return } // set when the display's next frame comes
         if w.hasOwnPicture {
             w.layer.aspect = Float(w.frame.height / w.frame.width)
             w.stream?.resize(width: Int(w.frame.width * 2), height: Int(w.frame.height * 2))

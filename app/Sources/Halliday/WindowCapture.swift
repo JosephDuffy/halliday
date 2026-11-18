@@ -26,6 +26,13 @@ final class CaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "halliday.capture")
     private(set) var stoppedWithError: String?
+    /// What changed in the frames delivered since `takeChanges`, as fractions of the frame (0..1,
+    /// top left): the display's capture says which window is busy (`WindowManager.updateOwnCaptures`).
+    private var changes: [CGRect] = []
+    private var frameSize = CGSize.zero
+    /// Debug: log the first frames' changed rectangles (`--log-dirty`).
+    private static let logsDirty = CommandLine.arguments.contains("--log-dirty")
+    private var logged = 0
 
     init(name: String) {
         self.name = name
@@ -48,6 +55,28 @@ final class CaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         try await stream.startCapture()
         self.stream = stream
         configuration = config
+        full = (width, height, fps)
+    }
+
+    /// The size and rate the stream was started with (`setIdle` returns to them).
+    private(set) var full: (width: Int, height: Int, fps: Int32) = (0, 0, 60)
+    private(set) var idle = false
+
+    /// Idle: frames of 64 × 36, one every 2 s at most, until woken. The window server makes every
+    /// frame a stream asks for, used or not: the whole virtual display's, 18.7 million pixels 60
+    /// times a second while a page moves on it, was a fifth to a third of the GPU's time.
+    @MainActor
+    func setIdle(_ on: Bool) {
+        guard on != idle, let stream, let config = configuration else { return }
+        idle = on
+        log("[capture] \(name): \(on ? "idle (nothing shows it)" : "awake")")
+        config.width = on ? 64 : full.width
+        config.height = on ? 36 : full.height
+        config.minimumFrameInterval = on ? CMTime(value: 2, timescale: 1) : CMTime(value: 1, timescale: full.fps)
+        let name = name
+        stream.updateConfiguration(config) { error in
+            if let error { log("[capture] \(name): couldn't \(on ? "idle" : "wake"): \(error.localizedDescription)") }
+        }
     }
 
     /// Changes the size of the frames (the captured window changed size).
@@ -74,8 +103,8 @@ final class CaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // Nothing in the picture changed: the frame isn't passed on (copying and mipmapping it on
         // the GPU was most of what windows in VR cost).
         // (An unchanged frame comes with one empty rectangle, not with none.)
-        if let dirty = info?[.dirtyRects] as? [NSDictionary],
-           dirty.allSatisfy({ CGRect(dictionaryRepresentation: $0).map { $0.width <= 0 || $0.height <= 0 } ?? true }) { return }
+        let dirty = (info?[.dirtyRects] as? [NSDictionary])?.compactMap { CGRect(dictionaryRepresentation: $0) }
+        if let dirty, dirty.allSatisfy({ $0.width <= 0 || $0.height <= 0 }) { return }
 
         // The part of the frame the content covers: its rectangle in points times the display's scale.
         var content: CGRect?
@@ -83,15 +112,36 @@ final class CaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
            let scale = info?[.scaleFactor] as? CGFloat, r.width > 0, r.height > 0 {
             content = CGRect(x: r.minX * scale, y: r.minY * scale, width: r.width * scale, height: r.height * scale)
         }
+        let size = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
+        if Self.logsDirty, logged < 20, let dirty {
+            logged += 1
+            log("[capture] \(name): frame \(Int(size.width))×\(Int(size.height)), changed \(dirty.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))×\(Int($0.height))" }.joined(separator: "; "))")
+        }
         lock.lock(); defer { lock.unlock() }
         latest = pixels
         latestContent = content
         sequence += 1
+        if let dirty, size.width > 0, size.height > 0 {
+            // (The rectangles are in the frame's pixels.)
+            for r in dirty where changes.count < 64 {
+                changes.append(CGRect(x: r.minX / size.width, y: r.minY / size.height, width: r.width / size.width, height: r.height / size.height))
+            }
+        } else if changes.count < 64 {
+            changes.append(CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         lock.lock(); defer { lock.unlock() }
         stoppedWithError = error.localizedDescription
+    }
+
+    /// The parts of the frame that changed since the last call (fractions of the frame).
+    func takeChanges() -> [CGRect] {
+        lock.lock(); defer { lock.unlock() }
+        let c = changes
+        changes = []
+        return c
     }
 
     /// The newest frame, if it arrived since the last call.
