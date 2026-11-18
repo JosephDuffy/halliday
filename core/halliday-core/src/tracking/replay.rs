@@ -9,7 +9,7 @@ use std::io::Read;
 
 use crate::psvr2::protocol::{SlamRecord, StatusReport};
 use crate::recording::{Reader, RecordingError, Stream};
-use crate::tracking::{HeadTracker, TrackerConfig};
+use crate::tracking::{HeadPose, HeadTracker, TrackerConfig};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TrackEvaluation {
@@ -65,10 +65,13 @@ pub fn evaluate_with<R: Read>(
                 let before = sampled_host.and_then(|t| tracker.predict(t).map(|p| (t, p)));
                 let previous = tracker.predict(host_ns);
                 tracker.ingest_slam(&s, host_ns);
-                if let Some((t, b)) = before
+                if let Some((_, b)) = before
                     && b.predicted
-                    && let Some(a) = tracker.predict(t)
                 {
+                    let a = HeadPose {
+                        pose: HeadTracker::slam_head_pose(&s),
+                        ..b
+                    };
                     errors
                         .push(b.pose.orientation.angle_to(a.pose.orientation).to_degrees() as f64);
                     position_errors.push(distance_mm(b.pose.position, a.pose.position));
@@ -130,6 +133,8 @@ pub struct HorizonEvaluation {
     pub still_shake_p95_mm: f64,
     pub shake_arcmin: f64,
     pub shake_mm: f64,
+    /// With fusion on, the accelerometer's bias the filter ended with (m/s², room frame).
+    pub fusion_bias: Option<crate::math::Vec3>,
 }
 
 pub fn evaluate_horizon<R: Read>(
@@ -159,10 +164,11 @@ pub fn evaluate_horizon<R: Read>(
                     .clock_offset_ns()
                     .map(|o| s.vts_us as i64 * 1000 + o);
                 tracker.ingest_slam(&s, host_ns);
-                if let Some(t) = sampled
-                    && let Some(p) = tracker.predict(t)
-                {
-                    truth.push((t, p.pose));
+                // The truth is the pose as sent, not the tracker's view of it (which holds back
+                // part of each correction, and with fusion is filtered): a tracker is never
+                // measured against itself.
+                if let Some(t) = sampled {
+                    truth.push((t, HeadTracker::slam_head_pose(&s)));
                 }
             }
             _ => {}
@@ -229,6 +235,7 @@ pub fn evaluate_horizon<R: Read>(
     }
     let mut e = HorizonEvaluation {
         samples: angles.len(),
+        fusion_bias: tracker.fusion_bias(),
         ..Default::default()
     };
     if !angles.is_empty() {

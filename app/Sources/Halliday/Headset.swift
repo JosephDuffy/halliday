@@ -55,12 +55,22 @@ final class Headset: @unchecked Sendable {
     /// Starts looking for a headset over USB; connects and reconnects in the background.
     init() {
         session = halliday_session_open_usb()
+        applyFlags()
     }
 
     /// Replays a `.hrec` recording in real time. Nil if the file can't be read.
     init?(replaying url: URL, looping: Bool = true) {
         guard let s = halliday_session_open_replay(url.path, looping) else { return nil }
         session = s
+        applyFlags()
+    }
+
+    /// `--no-head-fusion`: the head's position without the accelerometer, to compare.
+    private func applyFlags() {
+        if CommandLine.arguments.contains("--no-head-fusion") {
+            setHeadFusion(false)
+            log("[tracking] head position without the accelerometer (--no-head-fusion)")
+        }
     }
 
     deinit { halliday_session_close(session) }
@@ -128,6 +138,10 @@ final class Headset: @unchecked Sendable {
     }
 
     /// View 0…3 (a frame holds two cameras; mode 4 has two kinds of frame); nil before a frame.
+    /// The head's position fused with the headset's accelerometer (on by default;
+    /// `--no-head-fusion` turns it off to compare).
+    func setHeadFusion(_ on: Bool) { halliday_session_set_head_fusion(session, on) }
+
     /// Passthrough: whether the bottom cameras' newest picture is kept (in memory only).
     func setCameraKeep(_ on: Bool) { halliday_session_set_camera_keep(session, on) }
 

@@ -78,6 +78,8 @@ struct Shared {
     /// The camera mode asked for (0: off) and the spots' threshold.
     camera_mode: AtomicU32,
     camera_threshold: AtomicU32,
+    /// What a new tracker is made with (at each connection, each replay's start).
+    tracker_config: Mutex<TrackerConfig>,
     camera: Mutex<[CameraView; CAMERA_VIEWS]>,
     /// Passthrough: while set, the newest picture of the bottom pair is kept (in memory only).
     camera_keep: AtomicBool,
@@ -116,6 +118,7 @@ impl Shared {
     fn new(link: LinkState) -> Shared {
         Shared {
             tracker: Mutex::new(HeadTracker::new(TrackerConfig::default())),
+            tracker_config: Mutex::new(TrackerConfig::default()),
             link: AtomicI32::new(link as i32),
             running: AtomicBool::new(true),
             calibration: Mutex::new(None),
@@ -146,8 +149,10 @@ impl Shared {
     fn reset_tracker(&self) {
         // Allocate replacement state while holding the same lock as prediction. The
         // replacement's token cannot be observed with the previous tracker's pose.
+        // The configuration is read before the tracker is locked: never both locks at once.
+        let config = *self.tracker_config.lock().unwrap();
         let mut tracker = self.tracker();
-        *tracker = HeadTracker::new(TrackerConfig::default());
+        *tracker = HeadTracker::new(config);
     }
 
     fn ingest(&self, stream: Stream, data: &[u8], host_ns: i64) {
@@ -277,6 +282,17 @@ impl Session {
 
     pub fn last_error(&self) -> Option<String> {
         self.shared.last_error.lock().unwrap().clone()
+    }
+
+    /// The head's position fused with the headset's accelerometer (on by default; ROADMAP
+    /// W19.2), for this tracker and the ones made after it.
+    pub fn set_head_fusion(&self, on: bool) {
+        self.shared
+            .tracker_config
+            .lock()
+            .unwrap()
+            .fuse_accelerometer = on;
+        self.shared.tracker().set_fuse_accelerometer(on);
     }
 
     /// Switches the headset's tracking cameras to `mode` (0: off; 1: the two bottom cameras,

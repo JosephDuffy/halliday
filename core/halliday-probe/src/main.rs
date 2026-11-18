@@ -7,6 +7,9 @@
 //!                                           live status + pose, optionally recorded to FILE
 //! halliday-probe replay FILE                statistics of a recording
 //! halliday-probe track FILE                 head-tracker prediction error over a recording
+//! halliday-probe score [-v SPEC]... [--ahead MS,...] [--per-file] FILE|DIR...
+//!                                           the head tracker's scorecard over recordings: error
+//!                                           at the time shown and shake, for tracker variants
 //! halliday-probe imu FILE                   the headset's IMU samples as CSV (its vibration)
 //! halliday-probe synth FILE [-s SECONDS]    write a synthetic recording (looking left and right)
 //! halliday-probe game-sim [-s SECONDS]      act as a VR game on Halliday's OpenVR bridge
@@ -47,6 +50,7 @@ const USAGE: &str = "usage:
   halliday-probe hands DUMP.txt [--lag MS] [--fit] [--focal PX] [--mount] [--bottom-only] [--leds FILE] [--list]
   halliday-probe replay FILE
   halliday-probe track FILE
+  halliday-probe score [-v NAME:KEY=VALUE,...]... [--ahead MS,...] [--per-file] FILE|DIR...
   halliday-probe imu FILE          the headset's IMU samples as CSV
   halliday-probe reset
   halliday-probe fisheye-pairs PREFIX [-n ROUNDS]
@@ -101,6 +105,7 @@ fn main() -> ExitCode {
             Some(path) => track(path),
             None => Err("track needs a FILE".into()),
         },
+        Some("score") => score(&args[1..]),
         Some("synth") => synth(&args[1..]),
         Some("game-sim") => game_sim(&args[1..]),
         Some("game-peek") => game_peek(&args[1..]),
@@ -1003,6 +1008,163 @@ fn axes(path: &str, seconds: f64) -> Result<(), Error> {
         );
     }
     println!("in use: [+p2 +p1 -p0]");
+    Ok(())
+}
+
+/// A tracker variant for `score`: `NAME:KEY=VALUE,...` (or without a name), applied over the
+/// defaults.
+fn tracker_variant(spec: &str) -> Result<(String, halliday_core::tracking::TrackerConfig), Error> {
+    let (name, settings) = match spec.split_once(':') {
+        Some((n, s)) => (n.to_string(), s),
+        None => (spec.to_string(), spec),
+    };
+    let mut c = halliday_core::tracking::TrackerConfig::default();
+    for kv in settings.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("{kv}: KEY=VALUE expected"))?;
+        let f: f64 = v.parse().map_err(|_| format!("{kv}: not a number"))?;
+        let ms = (f * 1e6) as i64;
+        match k {
+            "fusion" => c.fuse_accelerometer = f != 0.0,
+            "predict_position" => c.predict_position = f != 0.0,
+            "accel_noise" => c.fusion.accel_noise = f,
+            "bias_walk" => c.fusion.bias_walk = f,
+            "fix_noise" => c.fusion.fix_noise = f,
+            "glide" => c.fusion.glide = f,
+            "glide_from" => c.fusion.glide_from = f,
+            "jump" => c.fusion.jump = f,
+            "still_speed" => c.still_speed = f as f32,
+            "fused_still_speed" => c.fused_still_speed = f as f32,
+            "smooth_ms" => c.correction_smoothing_ns = ms,
+            "still_window_ms" => c.still_window_ns = ms,
+            "still_turn_deg" => c.still_turn = (f as f32).to_radians(),
+            "extrapolation_window_ms" => c.extrapolation_window_ns = ms,
+            "acceleration_window_ms" => c.acceleration_window_ns = ms,
+            _ => return Err(format!("{k}: unknown setting").into()),
+        }
+    }
+    Ok((name, c))
+}
+
+/// The scorecard (ROADMAP W19.1): every variant over every recording, at each horizon (a frame
+/// predicted that far ahead and shown then), summed over the recordings by their frames.
+fn score(args: &[String]) -> Result<(), Error> {
+    let mut variants = vec![
+        tracker_variant("defaults:")?,
+        tracker_variant("unfused:fusion=0")?,
+    ];
+    let mut aheads = vec![12i64, 24, 34];
+    let mut per_file = false;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-v" => {
+                i += 1;
+                variants.push(tracker_variant(args.get(i).ok_or("-v needs a SPEC")?)?);
+            }
+            "--ahead" => {
+                i += 1;
+                aheads = args
+                    .get(i)
+                    .ok_or("--ahead needs MS,...")?
+                    .split(',')
+                    .map(|s| s.parse::<i64>())
+                    .collect::<Result<_, _>>()?;
+            }
+            "--per-file" => per_file = true,
+            p => {
+                let path = std::path::Path::new(p);
+                if path.is_dir() {
+                    let mut found: Vec<_> = std::fs::read_dir(path)?
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.extension().is_some_and(|x| x == "hrec"))
+                        .collect();
+                    found.sort();
+                    paths.extend(found);
+                } else {
+                    paths.push(path.to_path_buf());
+                }
+            }
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        return Err("score needs recordings (FILE.hrec or a folder of them)".into());
+    }
+    println!(
+        "{} recording(s): {}",
+        paths.len(),
+        paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "{:<16} {:>5}  {:>8} {:>8}  {:>7} {:>7}  {:>7} {:>8}  {:>7} {:>8}",
+        "variant", "ahead", "deg", "p95", "mm", "p95", "still'", "still mm", "shake'", "shake mm"
+    );
+    for (name, config) in &variants {
+        for &ahead in &aheads {
+            let mut rows = Vec::new();
+            for path in &paths {
+                let h = track_replay::evaluate_horizon(
+                    recording::Reader::new(BufReader::new(File::open(path)?))?,
+                    *config,
+                    ahead * 1_000_000,
+                    ahead * 1_000_000,
+                )?;
+                rows.push((path, h));
+            }
+            let line = |label: &str, hs: &[&track_replay::HorizonEvaluation]| {
+                let n: f64 = hs.iter().map(|h| h.samples as f64).sum::<f64>().max(1.0);
+                let s: f64 = hs
+                    .iter()
+                    .map(|h| h.still_frames as f64)
+                    .sum::<f64>()
+                    .max(1.0);
+                let by_n = |f: &dyn Fn(&track_replay::HorizonEvaluation) -> f64| {
+                    hs.iter().map(|h| f(h) * h.samples as f64).sum::<f64>() / n
+                };
+                let by_s = |f: &dyn Fn(&track_replay::HorizonEvaluation) -> f64| {
+                    hs.iter().map(|h| f(h) * h.still_frames as f64).sum::<f64>() / s
+                };
+                println!(
+                    "{:<16} {:>5}  {:>8.4} {:>8.4}  {:>7.3} {:>7.3}  {:>7.3} {:>8.4}  {:>7.3} {:>8.4}",
+                    label,
+                    ahead,
+                    by_n(&|h| h.mean_error_deg),
+                    by_n(&|h| h.p95_error_deg),
+                    by_n(&|h| h.mean_position_error_mm),
+                    by_n(&|h| h.p95_position_error_mm),
+                    by_s(&|h| h.still_shake_arcmin),
+                    by_s(&|h| h.still_shake_mm),
+                    by_n(&|h| h.shake_arcmin),
+                    by_n(&|h| h.shake_mm),
+                );
+            };
+            line(name, &rows.iter().map(|r| &r.1).collect::<Vec<_>>());
+            if per_file {
+                for (path, h) in &rows {
+                    let file = path
+                        .file_stem()
+                        .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                    line(&format!("  {file}"), &[h]);
+                    if let Some(b) = h.fusion_bias {
+                        println!(
+                            "    accelerometer bias at the end: {:.3} {:.3} {:.3} m/s²",
+                            b[0], b[1], b[2]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "deg, mm: the error at the time shown (mean, p95); still: shake while the head hardly turns; shake: over all frames."
+    );
     Ok(())
 }
 

@@ -129,6 +129,8 @@ void halliday_session_set_camera(const HallidaySession *session, uint32_t mode, 
 /* Writes up to max spots, brightest first. False for a view that has had no frame. */
 bool halliday_session_camera_view(const HallidaySession *session, uint32_t view, HallidayCameraView *info,
                                   HallidayCameraSpot *out, uint32_t max);
+/* The head's position fused with the headset's accelerometer (on unless turned off). */
+void halliday_session_set_head_fusion(const HallidaySession *session, bool on);
 /* Passthrough: keep the bottom cameras' newest picture (in memory only; off drops it), and copy
    it out: left camera then right, side by side, 8 bits a pixel. False when there is none other
    than the one whose counter info holds, or it doesn't fit. */

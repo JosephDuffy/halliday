@@ -16,33 +16,86 @@
 //! of a second or so; after that its velocity is let die away, so a hidden controller comes to
 //! rest instead of sailing off. A fix after a loss, or one that moves the place by more than a
 //! few millimeters, is taken over a short glide: what is drawn never jumps.
+//!
+//! The head uses the same filter (`HeadTracker`, `TrackerConfig::fuse_accelerometer`): there the
+//! fixes are the headset's own SLAM poses (60 a second, ~23 ms old on arrival) and the
+//! accelerometer is the headset's, 2000 samples a second; its numbers are `PlaceTuning::HEAD`.
 
 use crate::math::Vec3;
 
-/// The accelerometer's noise as the model takes it, m/s² (it also stands for the error of the
-/// orientation that turns it into the room's frame: a degree is 0.17 m/s²).
-const ACCEL_NOISE: f64 = 0.8;
-/// How fast the accelerometer's bias is let wander, m/s² per √s.
-const BIAS_WALK: f64 = 0.3;
-/// A fix's noise, m (the solver is steady to under a millimeter; this also covers its
-/// occasional wrong lock a few millimeters off).
-const FIX_NOISE: f64 = 0.002;
-/// Without a fix for this long the velocity starts to die away, s.
-const COAST: f64 = 0.25;
-/// With this time constant, s.
-const COAST_FADE: f64 = 0.12;
-/// Without a fix for this long there is no place any more, s.
-const LOST: f64 = 3.0;
-/// A fix this far from where the filter had the controller is a new start, not a correction, m.
-const JUMP: f64 = 0.35;
-/// A correction larger than this is glided over, m.
-const GLIDE_FROM: f64 = 0.004;
-/// The glide's time constant, s.
-const GLIDE: f64 = 0.045;
-/// A place is carried at most this far past the newest accelerometer sample, s.
-const PAST_NEWEST: f64 = 0.06;
-/// Samples older than this are dropped (a fix is never that old), s.
-const KEEP: f64 = 0.6;
+/// The filter's numbers: how much it trusts each input, and how it behaves through a loss.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaceTuning {
+    /// The accelerometer's noise as the model takes it, m/s² (it also stands for the error of
+    /// the orientation that turns it into the room's frame: a degree is 0.17 m/s²).
+    pub accel_noise: f64,
+    /// How fast the accelerometer's bias is let wander, m/s² per √s.
+    pub bias_walk: f64,
+    /// A fix's noise, m.
+    pub fix_noise: f64,
+    /// Without a fix for this long the velocity starts to die away, s.
+    pub coast: f64,
+    /// With this time constant, s.
+    pub coast_fade: f64,
+    /// Without a fix for this long there is no place any more, s.
+    pub lost: f64,
+    /// A fix this far from where the filter had the thing is a new start, not a correction, m.
+    pub jump: f64,
+    /// A correction larger than this is glided over, m.
+    pub glide_from: f64,
+    /// The glide's time constant, s.
+    pub glide: f64,
+    /// A place is carried at most this far past the newest accelerometer sample, s.
+    pub past_newest: f64,
+    /// Samples older than this are dropped (a fix is never that old), s.
+    pub keep: f64,
+}
+
+impl PlaceTuning {
+    /// A Sense controller seen by the headset's cameras. The solver is steady to under a
+    /// millimeter; the fix's noise also covers its occasional wrong lock a few millimeters off.
+    pub const CONTROLLER: PlaceTuning = PlaceTuning {
+        accel_noise: 0.8,
+        bias_walk: 0.3,
+        fix_noise: 0.002,
+        coast: 0.25,
+        coast_fade: 0.12,
+        lost: 3.0,
+        jump: 0.35,
+        glide_from: 0.004,
+        glide: 0.045,
+        past_newest: 0.06,
+        keep: 0.6,
+    };
+
+    /// The headset: SLAM poses as fixes. They come all the time (the tracker calls the stream
+    /// dead after 0.5 s), shake by a fraction of a millimeter, and jump only when the headset
+    /// finds itself again. Past the newest sample the head tracker carries the place itself
+    /// (the neck's lever), so the filter stops there. Chosen with `halliday-probe score`.
+    /// On the worn recording, 24 ms ahead: the position's error 1.40 → 0.57 mm (p95 4.9 →
+    /// 1.5), the shake while still 0.058 → 0.059 mm, over all frames 0.35 → 0.33 mm. Trusting
+    /// the accelerometer more (a lower `accel_noise`, a higher `bias_walk`) or the SLAM poses
+    /// more (a lower `fix_noise`) gives a little less error and more shake.
+    pub const HEAD: PlaceTuning = PlaceTuning {
+        accel_noise: 1.5,
+        bias_walk: 0.03,
+        fix_noise: 0.003,
+        coast: 0.25,
+        coast_fade: 0.12,
+        lost: 0.5,
+        jump: 0.05,
+        glide_from: 0.0,
+        glide: 0.12,
+        past_newest: 0.0,
+        keep: 0.3,
+    };
+}
+
+impl Default for PlaceTuning {
+    fn default() -> Self {
+        PlaceTuning::CONTROLLER
+    }
+}
 
 /// One axis: place, velocity, the accelerometer's bias, and how sure each is.
 #[derive(Debug, Clone, Copy)]
@@ -55,18 +108,18 @@ struct Axis {
 }
 
 impl Axis {
-    fn at(p: f64) -> Axis {
+    fn at(p: f64, t: &PlaceTuning) -> Axis {
         Axis {
             p,
             v: 0.0,
             b: 0.0,
-            c: [FIX_NOISE * FIX_NOISE, 0.0, 0.0, 1.0, 0.0, 0.25],
+            c: [t.fix_noise * t.fix_noise, 0.0, 0.0, 1.0, 0.0, 0.25],
         }
     }
 
     /// Carried on `dt` seconds under the measured acceleration `a` (m/s², gravity taken off).
     /// `fade`: the share of the velocity kept (1 while fixes come).
-    fn carry(&mut self, a: f64, dt: f64, fade: f64) {
+    fn carry(&mut self, a: f64, dt: f64, fade: f64, t: &PlaceTuning) {
         let acc = a - self.b;
         self.p += self.v * dt + 0.5 * acc * dt * dt;
         self.v = (self.v + acc * dt) * fade;
@@ -79,21 +132,21 @@ impl Axis {
         let n_pb = pb + dt * vb - h * bb;
         let n_vv = vv - 2.0 * dt * vb + dt * dt * bb;
         let n_vb = vb - dt * bb;
-        let q = ACCEL_NOISE * ACCEL_NOISE;
+        let q = t.accel_noise * t.accel_noise;
         self.c = [
             n_pp + q * h * h,
             n_pv + q * h * dt,
             n_pb,
             n_vv + q * dt * dt,
             n_vb,
-            bb + BIAS_WALK * BIAS_WALK * dt,
+            bb + t.bias_walk * t.bias_walk * dt,
         ];
     }
 
     /// Corrected by a fix `z` of the place. Returns how far the place moved.
-    fn fix(&mut self, z: f64) -> f64 {
+    fn fix(&mut self, z: f64, t: &PlaceTuning) -> f64 {
         let [pp, pv, pb, vv, vb, bb] = self.c;
-        let s = pp + FIX_NOISE * FIX_NOISE;
+        let s = pp + t.fix_noise * t.fix_noise;
         let (kp, kv, kb) = (pp / s, pv / s, pb / s);
         let e = z - self.p;
         self.p += kp * e;
@@ -122,18 +175,45 @@ pub struct PlaceFilter {
     samples: std::collections::VecDeque<(f64, Vec3)>,
     /// What is still to be taken of the last large correction (m), as of `time`.
     glide: [f64; 3],
+    tuning: PlaceTuning,
 }
 
 impl PlaceFilter {
+    pub fn new(tuning: PlaceTuning) -> PlaceFilter {
+        PlaceFilter {
+            tuning,
+            ..Default::default()
+        }
+    }
+
     /// One accelerometer sample at `time` (seconds, the clock the fixes are on).
     pub fn sample(&mut self, time: f64, acceleration: Vec3) {
         if self.samples.back().is_some_and(|s| time <= s.0) {
             return;
         }
         self.samples.push_back((time, acceleration));
-        while self.samples.front().is_some_and(|s| s.0 < time - KEEP) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|s| s.0 < time - self.tuning.keep)
+        {
             self.samples.pop_front();
         }
+    }
+
+    /// The newest accelerometer sample's moment (s), if any is kept.
+    pub fn newest_sample(&self) -> Option<f64> {
+        self.samples.back().map(|s| s.0)
+    }
+
+    /// The newest fix's moment (s), once there is one.
+    pub fn fixed_at(&self) -> Option<f64> {
+        self.axes.map(|_| self.time)
+    }
+
+    /// The accelerometer's bias as the filter has it, m/s² (room frame).
+    pub fn bias(&self) -> Option<Vec3> {
+        self.axes.map(|a| a.map(|x| x.b as f32))
     }
 
     /// The cameras saw the controller at `place` (m, the room's frame) at `time`.
@@ -148,25 +228,26 @@ impl PlaceFilter {
         }
         let since = time - self.time;
         let before = self.glide_at(time);
-        Self::carry(&mut axes, &self.samples, self.time, time, self.time);
+        let t = self.tuning;
+        Self::carry(&mut axes, &self.samples, self.time, time, self.time, &t);
         let off = (0..3)
             .map(|i| (z[i] - axes[i].p).powi(2))
             .sum::<f64>()
             .sqrt();
-        if since > LOST || off > JUMP {
+        if since > t.lost || off > t.jump {
             // Not the same track any more: found again elsewhere.
             let shown: Vec<f64> = (0..3).map(|i| axes[i].p + before[i]).collect();
             self.start(time, z);
-            if since <= LOST {
+            if since <= t.lost {
                 self.glide = [shown[0] - z[0], shown[1] - z[1], shown[2] - z[2]];
             }
             return;
         }
-        let moved = [0, 1, 2].map(|i| axes[i].fix(z[i]));
+        let moved = [0, 1, 2].map(|i| axes[i].fix(z[i], &t));
         // What is shown goes on from where it was: a large correction is taken gradually.
         let size = moved.iter().map(|m| m * m).sum::<f64>().sqrt();
         self.glide = before;
-        if size > GLIDE_FROM {
+        if size > t.glide_from {
             self.glide = [0, 1, 2].map(|i| self.glide[i] - moved[i]);
         }
         self.axes = Some(axes);
@@ -178,12 +259,13 @@ impl PlaceFilter {
     /// for too long.
     pub fn place(&self, time: f64) -> Option<(Vec3, Vec3)> {
         let mut axes = self.axes?;
-        if time - self.time > LOST {
+        let t = self.tuning;
+        if time - self.time > t.lost {
             return None;
         }
         let newest = self.samples.back().map_or(self.time, |s| s.0);
-        let until = time.min(newest + PAST_NEWEST).max(self.time);
-        Self::carry(&mut axes, &self.samples, self.time, until, self.time);
+        let until = time.min(newest + t.past_newest).max(self.time);
+        Self::carry(&mut axes, &self.samples, self.time, until, self.time, &t);
         // (The glide goes by the clock, also while no sample comes.)
         let glide = self.glide_at(time);
         Some((
@@ -194,11 +276,12 @@ impl PlaceFilter {
 
     /// Forgets the controller (it disconnected, the room's frame changed).
     pub fn reset(&mut self) {
-        *self = PlaceFilter::default();
+        *self = PlaceFilter::new(self.tuning);
     }
 
     fn start(&mut self, time: f64, z: [f64; 3]) {
-        self.axes = Some([Axis::at(z[0]), Axis::at(z[1]), Axis::at(z[2])]);
+        let t = &self.tuning;
+        self.axes = Some([Axis::at(z[0], t), Axis::at(z[1], t), Axis::at(z[2], t)]);
         self.time = time;
         self.glide = [0.0; 3];
         self.drop_before(time);
@@ -212,7 +295,10 @@ impl PlaceFilter {
     }
 
     fn glide_at(&self, time: f64) -> [f64; 3] {
-        let left = (-(time - self.time).max(0.0) / GLIDE).exp();
+        if self.tuning.glide <= 0.0 {
+            return [0.0; 3];
+        }
+        let left = (-(time - self.time).max(0.0) / self.tuning.glide).exp();
         self.glide.map(|g| g * left)
     }
 
@@ -224,6 +310,7 @@ impl PlaceFilter {
         from: f64,
         to: f64,
         fixed: f64,
+        tuning: &PlaceTuning,
     ) {
         let mut now = from;
         let mut acceleration = [0.0f64; 3];
@@ -243,9 +330,9 @@ impl PlaceFilter {
             let mut t = now;
             while t < end {
                 let dt = (end - t).min(0.005);
-                let coasting = (t + dt - fixed - COAST).max(0.0);
+                let coasting = (t + dt - fixed - tuning.coast).max(0.0);
                 let fade = if coasting > 0.0 {
-                    (-dt / COAST_FADE).exp()
+                    (-dt / tuning.coast_fade).exp()
                 } else {
                     1.0
                 };
@@ -256,7 +343,7 @@ impl PlaceFilter {
                     } else {
                         acceleration[i]
                     };
-                    axes[i].carry(a, dt, fade);
+                    axes[i].carry(a, dt, fade, tuning);
                 }
                 t += dt;
             }

@@ -80,6 +80,22 @@ pub unsafe extern "C" fn halliday_session_set_camera(
     unsafe { &*session }.0.set_camera(mode, threshold);
 }
 
+/// The head's position fused with the headset's accelerometer (on unless turned off).
+///
+/// # Safety
+/// `session` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn halliday_session_set_head_fusion(
+    session: *const HallidaySession,
+    on: bool,
+) {
+    if session.is_null() {
+        return;
+    }
+    // SAFETY: checked for null.
+    unsafe { &*session }.0.set_head_fusion(on);
+}
+
 /// Passthrough: whether the bottom cameras' newest picture is kept for
 /// `halliday_session_camera_image` (in memory only; off drops it).
 ///

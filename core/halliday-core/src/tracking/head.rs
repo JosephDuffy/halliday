@@ -34,6 +34,11 @@ use std::collections::VecDeque;
 use crate::math::{Pose, Quat, Vec3};
 use crate::psvr2::protocol::{SlamRecord, StatusReport};
 use crate::tracking::clock::{ClockOffset, VtsUnwrapper};
+use crate::tracking::place::{PlaceFilter, PlaceTuning};
+
+/// Standard gravity, m/s²: what the accelerometer reads upward at rest (9.80 to 9.83 measured
+/// on the recordings; the filter's bias takes the rest).
+const GRAVITY: f32 = 9.806_65;
 
 /// Weight of the newest SLAM-to-SLAM velocity of the pivot in the smoothed one.
 const VELOCITY_SMOOTHING: f32 = 0.5;
@@ -97,6 +102,16 @@ pub struct TrackerConfig {
     /// over this long and the same span before, and carried ahead too. 0: the rate is taken as
     /// constant. Only while the head turns (`still_turn`): at rest it would be noise.
     pub acceleration_window_ns: i64,
+    /// The position fused with the headset's accelerometer (ROADMAP W19.2): the SLAM poses are
+    /// fixes of a moment already past, and the 2000 Hz accelerometer, turned into the room's
+    /// frame with gravity taken off, carries the place from each to the newest sample; from
+    /// there the neck's lever carries it on as without. Off: the SLAM pose carried forward with
+    /// a velocity from differences of SLAM poses.
+    pub fuse_accelerometer: bool,
+    pub fusion: PlaceTuning,
+    /// `still_speed` for the fused path: its velocity is steadier than one from differences of
+    /// SLAM poses, and carried forward in full only above this (m/s).
+    pub fused_still_speed: f32,
 }
 
 impl Default for TrackerConfig {
@@ -116,6 +131,10 @@ impl Default for TrackerConfig {
             correction_smoothing_ns: 60_000_000,
             still_speed: 0.05,
             acceleration_window_ns: 0,
+            // Chosen with `halliday-probe score` (W19.2; `PlaceTuning::HEAD` has the numbers).
+            fuse_accelerometer: true,
+            fusion: PlaceTuning::HEAD,
+            fused_still_speed: 0.1,
         }
     }
 }
@@ -209,6 +228,12 @@ pub struct HeadTracker {
     last_target_vts: std::sync::atomic::AtomicI64,
     recenter: Option<Pose>,
     status: HeadsetStatus,
+    /// The SLAM tracker's origin fused with the accelerometer (`fuse_accelerometer`).
+    place: PlaceFilter,
+    /// The orientation (the gyro's frame, before the 90° correction) at the newest IMU sample,
+    /// carried by the gyro from the newest SLAM pose: what turns each accelerometer sample into
+    /// the room's frame. None until a sample arrives after the newest pose.
+    sample_orientation: Option<(i64, Quat)>,
 }
 
 impl HeadTracker {
@@ -216,12 +241,42 @@ impl HeadTracker {
         HeadTracker {
             config,
             imu: VecDeque::with_capacity(IMU_HISTORY),
+            place: PlaceFilter::new(config.fusion),
             ..Default::default()
         }
     }
 
     pub fn status(&self) -> HeadsetStatus {
         self.status
+    }
+
+    /// The head pose a SLAM record says, as sent (no prediction, smoothing or recenter): the
+    /// truth replays are measured against.
+    pub fn slam_head_pose(record: &SlamRecord) -> Pose {
+        Pose {
+            position: record.tracking_position(),
+            orientation: SLAM_CORRECTION * record.tracking_orientation().normalized(),
+        }
+        .compose(SLAM_TO_HEAD)
+    }
+
+    /// Fusion with the accelerometer on or off (`TrackerConfig::fuse_accelerometer`), from the
+    /// next sample and pose on.
+    pub fn set_fuse_accelerometer(&mut self, on: bool) {
+        if self.config.fuse_accelerometer != on {
+            self.config.fuse_accelerometer = on;
+            self.place.reset();
+            self.sample_orientation = None;
+        }
+    }
+
+    /// The accelerometer's bias as the fused filter has it (m/s², the room's frame), while
+    /// fusion is on: a check that gravity is taken off right (it stays a fraction of 1).
+    pub fn fusion_bias(&self) -> Option<Vec3> {
+        self.config
+            .fuse_accelerometer
+            .then(|| self.place.bias())
+            .flatten()
     }
 
     /// Estimated `host_ns - vts_ns`, once IMU data has arrived.
@@ -261,11 +316,29 @@ impl HeadTracker {
             if self.imu.len() == IMU_HISTORY {
                 self.imu.pop_front();
             }
-            self.imu.push_back(ImuSample {
-                vts_ns,
-                gyro: rec.gyro_rad_s(),
-            });
+            let gyro = rec.gyro_rad_s();
+            let previous = self.imu.back().map(|s| s.vts_ns);
+            self.imu.push_back(ImuSample { vts_ns, gyro });
             newest = Some(vts_ns);
+            if self.config.fuse_accelerometer
+                && previous.is_none_or(|p| vts_ns > p)
+                && let Some(slam) = self.slam
+                && vts_ns > slam.vts_ns
+            {
+                // The orientation at this sample: the gyro carries it on from the last one (a
+                // sample stands for the time before it), or from the newest pose.
+                let q = match self.sample_orientation {
+                    Some((t, q)) if t >= slam.vts_ns => {
+                        q * Quat::from_rotation_vector(scaled(gyro, vts_ns - t))
+                    }
+                    _ => self.integrated(&slam, vts_ns),
+                }
+                .normalized();
+                self.sample_orientation = Some((vts_ns, q));
+                let a = (SLAM_CORRECTION * q).rotate(rec.accel_m_s2());
+                self.place
+                    .sample(vts_ns as f64 * 1e-9, [a[0], a[1] - GRAVITY, a[2]]);
+            }
         }
         if let Some(vts_ns) = newest {
             self.clock.update(vts_ns, host_ns);
@@ -335,6 +408,16 @@ impl HeadTracker {
             }
         }
         self.slam = Some(sample);
+        if self.config.fuse_accelerometer {
+            self.place.fix(sample.vts_ns as f64 * 1e-9, position);
+            // Samples from here on are turned from this pose; the ones already in the filter
+            // since its moment keep the turn they had (a gyro's drift over 23 ms: nothing).
+            self.sample_orientation = self
+                .imu
+                .back()
+                .filter(|s| s.vts_ns > sample.vts_ns)
+                .map(|s| (s.vts_ns, self.integrated(&sample, s.vts_ns)));
+        }
         self.held_turn = Quat::IDENTITY;
         self.held_shift = [0.0; 3];
         self.held_at_vts = anchor;
@@ -406,31 +489,35 @@ impl HeadTracker {
         }
         let latest_gyro = self.imu.back().map_or([0.0; 3], |s| s.gyro);
 
-        let (orientation, pivot, predicted, slam_age_ns) = match self.clock.host_to_vts(at_host_ns)
-        {
-            None => (
-                slam.orientation,
-                slam.pivot,
-                false,
-                at_host_ns - slam.host_ns,
-            ),
-            Some(target) => {
-                // A pose asked for ahead of the data is a frame's: where the next
-                // correction will be taken from.
-                if self.imu.back().is_some_and(|s| target > s.vts_ns) {
-                    self.last_target_vts
-                        .fetch_max(target, std::sync::atomic::Ordering::Relaxed);
+        let (orientation, pivot, predicted, slam_age_ns, fused) =
+            match self.clock.host_to_vts(at_host_ns) {
+                None => (
+                    slam.orientation,
+                    slam.pivot,
+                    false,
+                    at_host_ns - slam.host_ns,
+                    None,
+                ),
+                Some(target) => {
+                    // A pose asked for ahead of the data is a frame's: where the next
+                    // correction will be taken from.
+                    if self.imu.back().is_some_and(|s| target > s.vts_ns) {
+                        self.last_target_vts
+                            .fetch_max(target, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let (orientation, pivot) = self.carried(&slam, target);
+                    let fused = self.fused_position(target, orientation);
+                    (orientation, pivot, true, target - slam.vts_ns, fused)
                 }
-                let (orientation, pivot) = self.carried(&slam, target);
-                (orientation, pivot, true, target - slam.vts_ns)
-            }
-        };
+            };
 
-        let position = if predicted && self.config.predict_position {
-            let lever = (SLAM_CORRECTION * orientation).rotate(NECK_LEVER);
-            [0, 1, 2].map(|i| pivot[i] + lever[i])
-        } else {
-            slam.position
+        let position = match fused {
+            Some(p) if self.config.predict_position => p,
+            _ if predicted && self.config.predict_position => {
+                let lever = (SLAM_CORRECTION * orientation).rotate(NECK_LEVER);
+                [0, 1, 2].map(|i| pivot[i] + lever[i])
+            }
+            _ => slam.position,
         };
         let tracker = Pose {
             position,
@@ -480,6 +567,68 @@ impl HeadTracker {
             slam_age_ns,
             predicted,
         })
+    }
+
+    /// The SLAM orientation carried by the gyro's samples up to `to_vts`, no further.
+    fn integrated(&self, slam: &SlamSample, to_vts: i64) -> Quat {
+        let mut q = slam.orientation;
+        let mut covered_until = slam.vts_ns;
+        for s in self
+            .imu
+            .iter()
+            .filter(|s| s.vts_ns > slam.vts_ns && s.vts_ns <= to_vts)
+        {
+            let dt_ns = (s.vts_ns - covered_until.max(s.vts_ns - IMU_PERIOD_NS)).max(0);
+            q = q * Quat::from_rotation_vector(scaled(s.gyro, dt_ns));
+            covered_until = s.vts_ns;
+        }
+        q.normalized()
+    }
+
+    /// The SLAM tracker's origin at `target_vts` from the fused filter, or none (fusion off,
+    /// no fix yet). Up to the newest accelerometer sample, the filter's place; past it, the
+    /// pivot is carried along its velocity (the filter's, less what turning about the neck
+    /// gives) and the lever is turned by `orientation`, the orientation predicted for the target.
+    fn fused_position(&self, target_vts: i64, orientation: Quat) -> Option<Vec3> {
+        if !self.config.fuse_accelerometer {
+            return None;
+        }
+        let newest = self.imu.back()?;
+        let fixed = (self.place.fixed_at()? * 1e9) as i64;
+        // No sample since the newest pose (the IMU stream stalled, or fusion just started): the
+        // filter can't say more than that pose, and the caller carries it as without fusion.
+        let sampled = (self.place.newest_sample()? * 1e9).round() as i64;
+        if sampled < fixed || sampled < newest.vts_ns {
+            return None;
+        }
+        let at = target_vts.min(newest.vts_ns).max(fixed);
+        let (p, v) = self.place.place(at as f64 * 1e-9)?;
+        if target_vts <= at {
+            return Some(p);
+        }
+        let q_at = match self.sample_orientation {
+            Some((t, q)) if t == at => q,
+            _ => self.integrated(&self.slam?, at),
+        };
+        let turn = SLAM_CORRECTION * q_at;
+        let lever_at = turn.rotate(NECK_LEVER);
+        let lever_target = (SLAM_CORRECTION * orientation).rotate(NECK_LEVER);
+        // How the lever's end moves while the head turns: ω × r, both in the room's frame.
+        let w = turn.rotate(newest.gyro);
+        let swing = [
+            w[1] * lever_at[2] - w[2] * lever_at[1],
+            w[2] * lever_at[0] - w[0] * lever_at[2],
+            w[0] * lever_at[1] - w[1] * lever_at[0],
+        ];
+        let pivot_v = [0, 1, 2].map(|i| v[i] - swing[i]);
+        let share = if self.config.fused_still_speed > 0.0 {
+            let speed = (pivot_v[0].powi(2) + pivot_v[1].powi(2) + pivot_v[2].powi(2)).sqrt();
+            (speed / self.config.fused_still_speed).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ahead = (target_vts - at).clamp(0, MAX_POSITION_EXTRAPOLATION_NS) as f32 * 1e-9;
+        Some([0, 1, 2].map(|i| p[i] - lever_at[i] + pivot_v[i] * ahead * share + lever_target[i]))
     }
 
     /// SLAM orientation carried forward to `target_vts` by the gyro.
@@ -630,7 +779,7 @@ fn scaled(gyro: Vec3, dt_ns: i64) -> Vec3 {
 mod tests {
     use super::*;
     use crate::math::tests::{assert_quat, assert_vec};
-    use crate::psvr2::protocol::{GYRO_SCALE_DEG_S, ImuRecord};
+    use crate::psvr2::protocol::{ACCEL_SCALE_M_S2, GYRO_SCALE_DEG_S, ImuRecord};
 
     const MS: i64 = 1_000_000;
     /// Host clock = VTS clock + 7 ms + 1 ms transport delay in these tests.
@@ -660,11 +809,30 @@ mod tests {
         }
     }
 
-    /// One status packet with two IMU samples, like the hardware sends at 1 kHz.
+    /// Raw accelerometer counts for what it reads in tracking axes (inverse of `accel_m_s2`).
+    fn raw_accel(m_s2: Vec3) -> [i16; 3] {
+        let r = |v: f32| (v / ACCEL_SCALE_M_S2).round() as i16;
+        [r(-m_s2[2]), r(-m_s2[0]), r(m_s2[1])]
+    }
+
+    /// What the accelerometer reads with the tracker at `orientation` (the gyro's frame) and
+    /// accelerating by `acceleration` (m/s², the room's frame): gravity's reaction plus that,
+    /// turned into its own axes.
+    fn accel_reading(orientation: Quat, acceleration: Vec3) -> [i16; 3] {
+        let up = [acceleration[0], acceleration[1] + GRAVITY, acceleration[2]];
+        raw_accel((SLAM_CORRECTION * orientation).conjugate().rotate(up))
+    }
+
+    /// One status packet with two IMU samples, like the hardware sends at 1 kHz: level and at
+    /// rest as far as the accelerometer can tell.
     fn status_pair(vts_us: u32, gyro: [i16; 3]) -> StatusReport {
+        status_pair_with(vts_us, gyro, accel_reading(Quat::IDENTITY, [0.0; 3]))
+    }
+
+    fn status_pair_with(vts_us: u32, gyro: [i16; 3], accel: [i16; 3]) -> StatusReport {
         let rec = ImuRecord {
             vts_us,
-            accel: [0, 8192, 0],
+            accel,
             gyro,
             dp_frame_count: 0,
             dp_line_count: 0,
@@ -828,35 +996,180 @@ mod tests {
         );
     }
 
+    /// Drives a tracker as the hardware does, `ms` milliseconds long: IMU pairs every
+    /// millisecond, read with the tracker at `pose(us)` and accelerating by `accel(us)` (the
+    /// room's frame, m/s²), and SLAM poses 60 times a second, each arriving 23 ms after its
+    /// moment; `shake(i)` is added to the i-th pose's position (its own noise). No turning.
+    fn drive(
+        t: &mut HeadTracker,
+        ms: u32,
+        pose: impl Fn(u32) -> Vec3,
+        accel: impl Fn(u32) -> Vec3,
+        shake: impl Fn(u32) -> Vec3,
+    ) {
+        let mut next_pose = 1u32;
+        for i in 0..ms {
+            let vts = i * 1000;
+            let host = (vts as i64 + 500) * 1000 + OFFSET + DELAY;
+            let reading = accel_reading(Quat::IDENTITY, accel(vts));
+            t.ingest_status(&status_pair_with(vts, [0; 3], reading), host);
+            while (next_pose * 16_667) as i64 * 1000 + 23 * MS + OFFSET <= host {
+                let at = next_pose * 16_667;
+                let s = shake(next_pose);
+                let p = pose(at);
+                let arrival = at as i64 * 1000 + 23 * MS + OFFSET;
+                t.ingest_slam(
+                    &slam_record(at, Quat::IDENTITY, [p[0] + s[0], p[1] + s[1], p[2] + s[2]]),
+                    arrival,
+                );
+                next_pose += 1;
+            }
+        }
+    }
+
+    fn unfused() -> TrackerConfig {
+        TrackerConfig {
+            fuse_accelerometer: false,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_moving_head_is_carried_forward() {
-        // 0.3 m/s along x, no turning: SLAM poses 60 times a second, each arriving 23 ms old.
+        // 0.3 m/s along x, no turning; with and without the accelerometer.
+        let v = 0.3f32;
+        let at = |us: u32| [v * us as f32 * 1e-6, 1.6, 0.0];
+        for config in [TrackerConfig::default(), unfused()] {
+            let mut t = HeadTracker::new(config);
+            drive(&mut t, 700, at, |_| [0.0; 3], |_| [0.0; 3]);
+            // 30 ms after the newest IMU sample.
+            let target = 699_500 + 30_000;
+            let host = target as i64 * 1000 + OFFSET;
+            let want = expected(Quat::IDENTITY, at(target)).position;
+            let got = t.predict(host).unwrap().pose.position;
+            assert_vec(got, want, 1e-3);
+        }
+        // Held as sent, it is behind by the pose's age.
+        let mut held = HeadTracker::new(TrackerConfig {
+            predict_position: false,
+            ..unfused()
+        });
+        drive(&mut held, 700, at, |_| [0.0; 3], |_| [0.0; 3]);
+        let host = 729_500 * 1000 + OFFSET;
+        let behind = held.predict(host).unwrap().pose.position;
+        let want = expected(Quat::IDENTITY, at(729_500)).position;
+        assert!(want[0] - behind[0] > v * 0.03, "{} {}", want[0], behind[0]);
+    }
+
+    #[test]
+    fn fusion_follows_a_bobbing_head_far_closer() {
+        // The head bobbing up and down 2 cm at 3 Hz (a quick nod of the body, a vibration): the
+        // poses say where it was 23 ms ago; the accelerometer how it moves since.
+        let w = std::f32::consts::TAU * 3.0;
+        let at = |us: u32| [0.0, 1.6 + 0.01 * (w * us as f32 * 1e-6).sin(), 0.0];
+        let accel = |us: u32| [0.0, -0.01 * w * w * (w * us as f32 * 1e-6).sin(), 0.0];
+        let error = |config: TrackerConfig| {
+            let mut t = HeadTracker::new(config);
+            let (mut sum, mut n) = (0.0f32, 0.0f32);
+            for end in (1000..2000).step_by(37) {
+                t = HeadTracker::new(config);
+                drive(&mut t, end, at, accel, |_| [0.0; 3]);
+                // A frame shown 24 ms after the newest sample.
+                let target = (end - 1) * 1000 + 500 + 24_000;
+                let got = t
+                    .predict(target as i64 * 1000 + OFFSET)
+                    .unwrap()
+                    .pose
+                    .position;
+                sum += (got[1] - expected(Quat::IDENTITY, at(target)).position[1]).abs();
+                n += 1.0;
+            }
+            let _ = t;
+            sum / n * 1000.0
+        };
+        let (fused, old) = (error(TrackerConfig::default()), error(unfused()));
+        println!("bobbing, 24 ms ahead: fused {fused:.2} mm, without {old:.2} mm");
+        assert!(fused < old / 2.0, "fused {fused} mm, without {old} mm");
+    }
+
+    #[test]
+    fn fusion_keeps_a_shaky_pose_still() {
+        // A still head whose poses shake by a fifth of a millimetre: the view moves far less.
+        let shake = |i: u32| [if i % 2 == 0 { 0.0002 } else { 0.0 }, 0.0, 0.0];
+        let mut t = HeadTracker::new(TrackerConfig::default());
+        drive(&mut t, 400, |_| [0.0, 1.6, 0.0], |_| [0.0; 3], shake);
+        let mut steps = 0.0f32;
+        let mut before: Option<f32> = None;
+        for end in (400..1400).step_by(8) {
+            drive_more(&mut t, end, 8, shake);
+            let now = t
+                .predict((end as i64 * 1000 + 24_000) * 1000 + OFFSET)
+                .unwrap()
+                .pose
+                .position[0];
+            if let Some(b) = before {
+                steps += (now - b).abs();
+            }
+            before = Some(now);
+        }
+        // The poses alone move 0.2 mm 60 times a second: 12 mm a second, 12 mm here.
+        assert!(steps < 0.003, "{steps}");
+        // And it stays where the poses are, on average.
+        let middle = expected(Quat::IDENTITY, [0.0001, 1.6, 0.0]).position[0];
+        assert!(
+            (before.unwrap() - middle).abs() < 0.0002,
+            "{} against {middle}",
+            before.unwrap()
+        );
+    }
+
+    /// `drive` continued: `ms` more milliseconds of a still head from `start` ms on.
+    fn drive_more(t: &mut HeadTracker, start: u32, ms: u32, shake: impl Fn(u32) -> Vec3) {
+        for i in start..start + ms {
+            let vts = i * 1000;
+            let host = (vts as i64 + 500) * 1000 + OFFSET + DELAY;
+            t.ingest_status(&status_pair(vts, [0; 3]), host);
+            // The pose whose arrival falls in this millisecond.
+            let k = vts.saturating_sub(23_000) / 16_667 + 1;
+            let at = k * 16_667;
+            let arrival = at as i64 * 1000 + 23 * MS + OFFSET;
+            if arrival <= host && arrival > host - MS {
+                let s = shake(k);
+                t.ingest_slam(
+                    &slam_record(at, Quat::IDENTITY, [s[0], 1.6 + s[1], s[2]]),
+                    arrival,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stalled_imu_falls_back_to_the_poses() {
+        // Moving at 0.3 m/s, then the IMU stops while poses go on: the position still follows
+        // the poses (as without fusion), it doesn't stop at the newest sample.
         let v = 0.3f32;
         let at = |us: u32| [v * us as f32 * 1e-6, 1.6, 0.0];
         let mut t = HeadTracker::new(TrackerConfig::default());
-        let mut held = HeadTracker::new(TrackerConfig {
-            predict_position: false,
-            ..Default::default()
-        });
-        feed_imu(&mut t, 0, 700, [0; 3]);
-        feed_imu(&mut held, 0, 700, [0; 3]);
-        let mut last = 0;
-        // (Forty poses: the first ones' corrections, taken gradually, have died away by then.)
-        for i in 1..=40u32 {
-            last = i * 16_667;
-            let host = (last as i64 * 1000) + 23 * MS + OFFSET;
-            t.ingest_slam(&slam_record(last, Quat::IDENTITY, at(last)), host);
-            held.ingest_slam(&slam_record(last, Quat::IDENTITY, at(last)), host);
+        drive(&mut t, 500, at, |_| [0.0; 3], |_| [0.0; 3]);
+        for k in 31..=40u32 {
+            let vts = k * 16_667;
+            t.ingest_slam(
+                &slam_record(vts, Quat::IDENTITY, at(vts)),
+                vts as i64 * 1000 + 23 * MS + OFFSET,
+            );
         }
-        // 30 ms after the newest pose was sampled.
-        let target = last + 30_000;
-        let host = target as i64 * 1000 + OFFSET;
-        let want = expected(Quat::IDENTITY, at(target)).position;
-        let got = t.predict(host).unwrap().pose.position;
-        assert_vec(got, want, 1e-3);
-        // Held as sent, it is 9 mm behind.
-        let behind = held.predict(host).unwrap().pose.position;
-        assert!((want[0] - behind[0] - v * 0.03).abs() < 1e-3);
+        let newest = 40 * 16_667;
+        let got = t
+            .predict(newest as i64 * 1000 + OFFSET)
+            .unwrap()
+            .pose
+            .position;
+        assert!(
+            (got[0] - at(newest)[0]).abs() < 0.01,
+            "{} against {}",
+            got[0],
+            at(newest)[0]
+        );
     }
 
     #[test]
@@ -978,12 +1291,17 @@ mod tests {
     #[test]
     fn a_pose_that_disagrees_is_taken_gradually() {
         // A still head whose SLAM poses shake by a fifth of a millimetre: frame to frame, the view moves
-        // far less than the poses do, and ends where they say.
-        let mut steady = HeadTracker::new(TrackerConfig::default());
+        // far less than the poses do, and ends where they say. (Without fusion: with it, see
+        // `fusion_keeps_a_shaky_pose_still`.)
+        let unfused = TrackerConfig {
+            fuse_accelerometer: false,
+            ..Default::default()
+        };
+        let mut steady = HeadTracker::new(unfused);
         let mut at_once = HeadTracker::new(TrackerConfig {
             correction_smoothing_ns: 0,
             still_speed: 0.0,
-            ..Default::default()
+            ..unfused
         });
         feed_imu(&mut steady, 0, 1200, [0; 3]);
         feed_imu(&mut at_once, 0, 1200, [0; 3]);
