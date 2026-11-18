@@ -64,6 +64,9 @@ struct Saber {
     var start: SIMD3<Float>
     var end: SIMD3<Float>
     var landsOnSurface: Bool
+    /// How much it lands on a surface, 0 to 1, eased by the caller as the pointer crosses a
+    /// panel's edge (nil: `landsOnSurface`'s 0 or 1). The beam's shading and the ring blend by it.
+    var surface: Float? = nil
     /// No ring where it lands (the app's own cursor is drawn there: a text beam, a hand).
     var hidesRing = false
     var mode: Mode
@@ -940,7 +943,7 @@ final class Renderer {
             videoKey: sphere?.key ?? .zero,
             videoKeyFit: sphere?.keyFit ?? .zero,
             saberStart: saber.map { SIMD4($0.start, $0.hidesRing ? 2 : 1) } ?? .zero,
-            saberEnd: saber.map { SIMD4($0.end, $0.landsOnSurface ? 1 : 0) } ?? .zero,
+            saberEnd: saber.map { SIMD4($0.end, $0.surface ?? ($0.landsOnSurface ? 1 : 0)) } ?? .zero,
             saberParams: SIMD4(saberEnergy, saberPress, saber?.fromHand == false ? 1 : 0, environmentFade),
             envParams: SIMD4(showReferenceBoxes ? 1 : 0, recenterProgress,
                              Float(environment == 4 && environmentTexture == nil ? 0 : environment), environmentYaw),

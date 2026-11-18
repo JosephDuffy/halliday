@@ -35,7 +35,7 @@ struct SceneUniforms {
     float4 videoKeyFit;      // for 6: x, y: how far from the backdrop's colour a pixel is still the room's, and from where it is all the video's own (0, 0: no backdrop found); z: how much brightness counts beside hue
     // The saber (Halliday's pointer beam, Night Glass).
     float4 saberStart;       // xyz: start (hand, or below the chin); w: 1 = draw
-    float4 saberEnd;         // xyz: end; w: 1 = lands on a surface (cursor ring there)
+    float4 saberEnd;         // xyz: end; w: how much it lands on a surface, 0 to 1 (eased; the cursor ring there)
     float4 saberParams;      // x: brightness (0.6 idle, 0.85 over a target, 1 pressed), y: 1 = pressed, z: 1 = no hand (fade in)
     float4 envParams;        // x: 1 = reference boxes, y: hold-to-recenter progress (0 = no ring), z: environment, w: its yaw
     float4 projShift;        // immersive page: xyz head movement since its frame was rendered (m), w: assumed scene depth (m)
@@ -1333,13 +1333,16 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
                 float px = tv * pixelAngle;
                 float along = ts / len;
                 float energy = u.saberParams.x;
-                float fade = u.saberEnd.w > 0.5 ? mix(1.0, 0.45, along) : (1.0 - along) * (1.0 - along);
+                // Landing on a surface and in the air shade the beam differently; between the two
+                // (the pointer crossing a panel's edge) it blends, never switches.
+                float lands = saturate(u.saberEnd.w);
                 // A hand's beam that lands nowhere stays lit along its length: it is how the user
                 // sees where the controller points.
-                if (u.saberParams.z < 0.5 && u.saberEnd.w < 0.5) fade = mix(1.0, 0.12, along);
+                float inAir = u.saberParams.z < 0.5 ? mix(1.0, 0.12, along) : (1.0 - along) * (1.0 - along);
+                float fade = mix(inAir, mix(1.0, 0.45, along), lands);
                 // No hand to start from (mouse pointer): the beam appears gradually, so it doesn't
                 // cut across what is being looked at.
-                if (u.saberParams.z > 0.5) fade *= u.saberEnd.w > 0.5 ? smoothstep(0.35, 0.95, along) : smoothstep(0.1, 0.5, along) * 2.0;
+                if (u.saberParams.z > 0.5) fade *= mix(smoothstep(0.1, 0.5, along) * 2.0, smoothstep(0.35, 0.95, along), lands);
                 float coreR = max(0.001, 0.75 * px);
                 float core = 1.0 - smoothstep(coreR, coreR + px, dist);
                 float glow = exp(-(dist * dist) / (0.007 * 0.007));
@@ -1350,10 +1353,12 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
         }
         // Cursor ring where it lands: constant angular size; closes to a dot while pressed.
         // (saberStart.w = 2: no ring; the app's own cursor is shown there instead.)
-        if (u.saberEnd.w > 0.5 && u.saberStart.w < 1.5) {
+        // It fades in and out with how much the beam lands (the pointer crossing a panel's edge).
+        float ringShown = saturate(u.saberEnd.w);
+        if (ringShown > 0.004 && u.saberStart.w < 1.5) {
             float3 toEnd = u.saberEnd.xyz - o;
             float a = acos(clamp(dot(d, normalize(toEnd)), -1.0, 1.0)) / pixelAngle;
-            color += ACCENT * exp(-(a * a) / 160.0) * 0.18;
+            color += ACCENT * exp(-(a * a) / 160.0) * 0.18 * ringShown;
             // Pressed: the ring closes to a dot. Otherwise a thin ring with a small center dot.
             // The ring closes smoothly into a dot as the button goes down (saberParams.y: 0 → 1).
             float press = u.saberParams.y;
@@ -1361,8 +1366,8 @@ fragment float4 scene_fs(FullscreenOut in [[stage_in]],
             float ring = 1.0 - smoothstep(0.7, 1.5, abs(a - ringR));
             float dot_ = 1.0 - smoothstep(mix(1.0, 3.4, press), mix(1.9, 4.4, press), a);
             float shade = 1.0 - smoothstep(1.5, 3.5, abs(a - ringR));
-            color *= 1.0 - 0.30 * shade;
-            color = mix(color, float3(1.0), saturate(max(ring, dot_)));
+            color *= 1.0 - 0.30 * shade * ringShown;
+            color = mix(color, float3(1.0), saturate(max(ring, dot_)) * ringShown);
         }
         return finish_view(color, u);
     }

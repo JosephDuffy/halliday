@@ -4468,6 +4468,11 @@ if !open, passthroughForVideo {
             volume: playerMuted ? 0 : Settings.shared.volume)
     }
 
+    /// The beam's reach (m) and how much it lands on a surface (0 to 1), eased (`frameTick`).
+    private var beamReach: Float?
+    private var beamSurface: Float = 0
+    private var beamTime = 0.0
+
     private func frameTick(head: HeadPose) {
         guard let view, let renderer else { return }
         lastHead = head
@@ -4603,9 +4608,27 @@ if !open, passthroughForVideo {
         let side: Float = senseHand == .left ? -1 : 1
         // With `--hands`, from where the cameras saw that controller.
         let seen = senseHasPointer ? handPlace(senseHand) : nil
+        // Crossing a panel's edge, the beam's end went in one frame from the air (1.6 m, 4 with a
+        // hand) to the panel, its shading from the air's to a surface's, and the ring popped in or
+        // out: in the middle of the view and fixed to the head, it read as the world stuttering.
+        // Its reach and how much it lands now glide over `Motion.quick`;
+        // its direction stays the pointer's, so the ring never lags sideways.
+        let reachTarget = landing ?? (senseHasPointer ? 4 : 1.6)
+        let surfaceTarget: Float = landing != nil ? 1 : 0
+        let beamNow = CACurrentMediaTime()
+        let beamStep = Float(1 - exp(-min(0.1, beamNow - beamTime) / (Motion.quick / 3)))
+        beamTime = beamNow
+        if let r = beamReach, abs(r - reachTarget) < 5 {
+            beamReach = r + (reachTarget - r) * beamStep
+            beamSurface += (surfaceTarget - beamSurface) * beamStep
+        } else {
+            beamReach = reachTarget
+            beamSurface = surfaceTarget
+        }
         var menuPointer: Saber? = Saber(start: seen ?? head.position + heading.act(senseHasPointer ? SIMD3(side * 0.20, -0.30, -0.42) : SIMD3(0.10, -0.30, -0.12)),
-                               end: head.position + pointerWorld * (landing ?? (senseHasPointer ? 4 : 1.6)),
+                               end: head.position + pointerWorld * (beamReach ?? reachTarget),
                                landsOnSurface: landing != nil,
+                               surface: beamSurface,
                                mode: pointerDown || drag != nil ? .pressed : (overTarget ? .overTarget : .idle),
                                fromHand: senseHasPointer)
         // Watching a video with its controls put away: no beam and no hilt either. They come back
