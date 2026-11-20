@@ -39,6 +39,10 @@ pub struct PlaceTuning {
     pub coast_fade: f64,
     /// Without a fix for this long there is no place any more, s.
     pub lost: f64,
+    /// Without a fix for this long no place is given out (`place`), s: by then it has come to
+    /// rest where the thing was last seen, which is no longer where it is. Shorter than `lost`,
+    /// so a thing found again soon after is still the same track, glided to.
+    pub unseen: f64,
     /// A fix this far from where the filter had the thing is a new start, not a correction, m.
     pub jump: f64,
     /// A correction larger than this is glided over, m.
@@ -61,6 +65,10 @@ impl PlaceTuning {
         coast: 0.25,
         coast_fade: 0.12,
         lost: 3.0,
+        // A hand hidden for 3 s was drawn for 3 s where it had been last seen, a hand in the
+        // air that wasn't there (docs/COMFORT.md F13). After 0.6 s the app draws its guess
+        // beside the body instead.
+        unseen: 0.6,
         jump: 0.35,
         glide_from: 0.004,
         glide: 0.045,
@@ -83,6 +91,7 @@ impl PlaceTuning {
         coast: 0.25,
         coast_fade: 0.12,
         lost: 0.5,
+        unseen: 0.5,
         jump: 0.05,
         glide_from: 0.0,
         glide: 0.12,
@@ -260,7 +269,7 @@ impl PlaceFilter {
     pub fn place(&self, time: f64) -> Option<(Vec3, Vec3)> {
         let mut axes = self.axes?;
         let t = self.tuning;
-        if time - self.time > t.lost {
+        if time - self.time > t.lost.min(t.unseen) {
             return None;
         }
         let newest = self.samples.back().map_or(self.time, |s| s.0);
@@ -496,7 +505,7 @@ mod tests {
             filter.sample(last + f64::from(k) / 250.0, [0.0; 3]);
         }
         let (soon, _) = filter.place(last + 0.1).unwrap();
-        let (later, velocity) = filter.place(last + 1.5).unwrap();
+        let (later, velocity) = filter.place(last + 0.55).unwrap();
         assert!(
             soon[0] > (0.5 * last) as f32 + 0.03,
             "it is carried on at first"
@@ -506,8 +515,8 @@ mod tests {
             "and doesn't sail off: {}",
             later[0]
         );
-        assert!(velocity[0].abs() < 0.01, "at rest: {}", velocity[0]);
-        assert!(filter.place(last + 4.0).is_none());
+        assert!(velocity[0].abs() < 0.05, "nearly at rest: {}", velocity[0]);
+        assert!(filter.place(last + 0.7).is_none(), "not given out any more");
     }
 
     #[test]

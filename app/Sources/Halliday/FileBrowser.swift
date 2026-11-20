@@ -271,7 +271,7 @@ final class FileBrowser: VRPanel {
                     await MainActor.run { [weak self] in
                         guard let self else { return }
                         thumbnails[url] = image
-                        if inView.contains(where: { $0.url == url }) { setNeedsDisplay() }
+                        redrawTile(of: url)
                     }
                 }
             }
@@ -296,11 +296,121 @@ final class FileBrowser: VRPanel {
                     frame = "\(Int(size.width)) × \(Int(size.height))"
                 }
                 guard let self else { return }
+                await self.prepare([image], for: self.wallThumb)
                 self.thumbnails[url] = image
                 self.facts[url] = Facts(length: length, badge: badge, frame: frame)
-                if self.inView.contains(where: { $0.url == url }) { self.setNeedsDisplay() }
+                self.redrawTile(of: url)
             }
         }
+    }
+
+    // The wall redrew whole, on the main thread, at every change of hover, every picture that
+    // arrived and every turn of a preview, scaling each tile's picture down again each time:
+    // 15.6 ms on average over 291 redraws of one session, two refreshes lost each
+    // (docs/COMFORT.md F7). Now a change that is one tile's redraws that tile alone, and a
+    // picture is scaled to its tile once (`scaled`).
+
+    /// On the wall a hover shows inside its tile only (and the places' rows inside themselves).
+    override var hoverIsLocal: Bool { isWall }
+
+    /// Redraws the row or tile of `url`, alone when it is known where it is.
+    private func redrawTile(of url: URL) {
+        guard let index = entries.firstIndex(where: { $0.url == url }), inView.indices.contains(index) else { return }
+        if let rect = controls.first(where: { $0.id == "row:\(index)" })?.rect {
+            setNeedsDisplay(region: rect.insetBy(dx: -6, dy: -6))
+        } else {
+            setNeedsDisplay()
+        }
+    }
+
+    /// A tile's name in lines, kept: measuring it word by word again at every redraw took
+    /// a millisecond or more a tile.
+    private var wrappedNames: [String: [String]] = [:]
+    private func wrapped(_ name: String, width: CGFloat) -> [String] {
+        let key = "\(Int(width))|\(name)"
+        if let kept = wrappedNames[key] { return kept }
+        let lines = NightGlass.wrap(name, style: .label, width: width)
+        if wrappedNames.count > 400 { wrappedNames.removeAll() }
+        wrappedNames[key] = lines
+        return lines
+    }
+
+    /// Pictures at the size they are drawn at, by picture and size in pixels.
+    private struct ScaledKey: Hashable { let image: ObjectIdentifier; let width, height: Int }
+    private var scaled: [ScaledKey: CGImage] = [:]
+
+    /// `image` filling a rectangle of `size` (dmm), cropped to its shape, at the panel's pixels.
+    /// Made here only when it wasn't made as the picture arrived (`prepare`): scaling one down
+    /// takes about 10 ms.
+    private func picture(_ image: CGImage, for size: CGSize) -> CGImage {
+        let (w, h) = Self.pixels(size)
+        let key = ScaledKey(image: ObjectIdentifier(image), width: w, height: h)
+        if let kept = scaled[key] { return kept }
+        guard let made = Self.scale(image, width: w, height: h) else { return image }
+        keep(made, as: key)
+        return made
+    }
+
+    private func keep(_ made: CGImage, as key: ScaledKey) {
+        // The pictures of the folders gone by are let go with them.
+        if scaled.count > 160 { scaled.removeAll() }
+        scaled[key] = made
+    }
+
+    private nonisolated static func pixels(_ size: CGSize) -> (Int, Int) {
+        (Int((size.width * 2).rounded(.up)), Int((size.height * 2).rounded(.up)))
+    }
+
+    private nonisolated static func scale(_ image: CGImage, width w: Int, height h: Int) -> CGImage? {
+        // In the panel's own colour space and byte order (VRPanel.install), with no alpha:
+        // drawn one pixel for one, it is then a copy, where another space's was converted at
+        // every draw (2 ms a tile).
+        guard w > 0, h > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        let scale = max(CGFloat(w) / CGFloat(image.width), CGFloat(h) / CGFloat(image.height))
+        let iw = CGFloat(image.width) * scale, ih = CGFloat(image.height) * scale
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: (CGFloat(w) - iw) / 2, y: (CGFloat(h) - ih) / 2, width: iw, height: ih))
+        return ctx.makeImage()
+    }
+
+    /// The wall's tile picture area and a folder tile's cell for `count` pictures, as last drawn.
+    private var wallThumb = CGSize.zero
+    private static func folderCell(_ thumb: CGSize, count: Int) -> CGSize {
+        let gap: CGFloat = 3
+        let across: CGFloat = count == 1 ? 1 : 2, down: CGFloat = count <= 2 ? 1 : 2
+        return CGSize(width: (thumb.width - gap * (across - 1)) / across, height: (thumb.height - gap * (down - 1)) / down)
+    }
+
+    /// Scales `images` to `size` off the main thread, before the tile that shows them is redrawn.
+    private func prepare(_ images: [CGImage], for size: CGSize) async {
+        guard isWall, size.width > 0 else { return }
+        let (w, h) = Self.pixels(size)
+        let wanted = images.filter { scaled[ScaledKey(image: ObjectIdentifier($0), width: w, height: h)] == nil }.map { Unchecked($0) }
+        guard !wanted.isEmpty else { return }
+        let made = await Task.detached(priority: .utility) { wanted.map { Unchecked(Self.scale($0.value, width: w, height: h)) } }.value
+        for (image, result) in zip(wanted, made) {
+            if let result = result.value { keep(result, as: ScaledKey(image: ObjectIdentifier(image.value), width: w, height: h)) }
+        }
+    }
+
+    private struct Unchecked<T>: @unchecked Sendable {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    /// Draws `image` filling `rect`, from its copy at that size.
+    private func fillScaled(_ ctx: CGContext, _ rect: CGRect, with image: CGImage) {
+        let made = picture(image, for: rect.size)
+        ctx.saveGState()
+        ctx.clip(to: rect)
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.interpolationQuality = .none
+        ctx.draw(made, in: CGRect(origin: .zero, size: rect.size))
+        ctx.restoreGState()
     }
 
     /// Three pictures from along a video (a quarter, a half, three quarters in), for the tile
@@ -322,8 +432,9 @@ final class FileBrowser: VRPanel {
                 pictures.append(Self.tilePicture(image, name: url.lastPathComponent).image)
             }
             guard let self, !pictures.isEmpty else { return }
+            await self.prepare(pictures, for: self.wallThumb)
             self.previews[url] = pictures
-            if self.inView.contains(where: { $0.url == url }) { self.setNeedsDisplay() }
+            self.redrawTile(of: url)
         }
     }
 
@@ -347,9 +458,10 @@ final class FileBrowser: VRPanel {
                     pictures.append(Self.tilePicture(image, name: url.lastPathComponent).image)
                 }
                 guard let self else { return }
+                await self.prepare(pictures, for: Self.folderCell(self.wallThumb, count: pictures.count))
                 self.folderCounts[folder] = videos.count
                 self.folderPictures[folder] = pictures
-                if self.inView.contains(where: { $0.url == folder }) { self.setNeedsDisplay() }
+                self.redrawTile(of: folder)
             }
         }
     }
@@ -563,6 +675,7 @@ final class FileBrowser: VRPanel {
         let tileWidth = (area.width - Self.tileGap * (columns - 1)) / columns
         let thumbHeight = (area.height - Self.tileGap * CGFloat(Self.wallRows - 1)) / CGFloat(Self.wallRows) - Self.tileText
         let first = scroll * perStep
+        wallThumb = CGSize(width: tileWidth, height: thumbHeight)
         for index in first..<min(entries.count, first + perPage) {
             let e = entries[index]
             let k = index - first
@@ -570,6 +683,9 @@ final class FileBrowser: VRPanel {
             let y = area.minY + CGFloat(k / Self.wallColumns) * (thumbHeight + Self.tileText + Self.tileGap)
             let tile = CGRect(x: x, y: y, width: tileWidth, height: thumbHeight + Self.tileText)
             row(ctx, "row:\(index)", tile.insetBy(dx: -6, dy: -6), radius: 20)
+            // A redraw of one tile (its hover, its picture arriving) draws that tile alone:
+            // the others' text and shades cost 3 to 5 ms even clipped away.
+            if !ctx.boundingBoxOfClipPath.intersects(tile.insetBy(dx: -6, dy: -6)) { continue }
             let thumb = CGRect(x: x, y: y, width: tileWidth, height: thumbHeight)
             ctx.saveGState()
             ctx.addPath(CGPath(roundedRect: thumb, cornerWidth: 14, cornerHeight: 14, transform: nil))
@@ -580,11 +696,12 @@ final class FileBrowser: VRPanel {
                 ctx.setFillColor(NSColor(white: 0, alpha: 0.35).cgColor)
                 ctx.fill(thumb)
                 let gap: CGFloat = 3
-                let across = pictures.count == 1 ? 1 : 2, down = pictures.count <= 2 ? 1 : 2
-                let cw = (thumb.width - gap * CGFloat(across - 1)) / CGFloat(across), ch = (thumb.height - gap * CGFloat(down - 1)) / CGFloat(down)
+                let across = pictures.count == 1 ? 1 : 2
+                let cell = Self.folderCell(thumb.size, count: pictures.count)
+                let cw = cell.width, ch = cell.height
                 for (k, picture) in pictures.prefix(4).enumerated() {
-                    Self.fill(ctx, CGRect(x: thumb.minX + CGFloat(k % across) * (cw + gap), y: thumb.minY + CGFloat(k / across) * (ch + gap), width: cw, height: ch),
-                              with: picture)
+                    fillScaled(ctx, CGRect(x: thumb.minX + CGFloat(k % across) * (cw + gap), y: thumb.minY + CGFloat(k / across) * (ch + gap), width: cw, height: ch),
+                               with: picture)
                 }
                 let chip = CGRect(x: thumb.minX + 10, y: thumb.minY + 10, width: 34, height: 26)
                 NightGlass.fill(ctx, chip, radius: 13, color: NSColor(white: 0, alpha: 0.55))
@@ -600,12 +717,12 @@ final class FileBrowser: VRPanel {
                     if let pictures = previews[e.url] {
                         let now = CACurrentMediaTime(), each = 0.9
                         shown = pictures[Int(now / each) % pictures.count]
-                        redraw(at: (now / each).rounded(.down) * each + each + 0.01)
+                        redraw(at: (now / each).rounded(.down) * each + each + 0.01, region: tile.insetBy(dx: -6, dy: -6))
                     } else {
                         requestPreviews(e.url)
                     }
                 }
-                Self.fill(ctx, thumb, with: shown)
+                fillScaled(ctx, thumb, with: shown)
             } else {
                 ctx.setFillColor(NSColor(white: 1, alpha: 0.06).cgColor)
                 ctx.fill(thumb)
@@ -647,7 +764,7 @@ final class FileBrowser: VRPanel {
             ctx.restoreGState()
             // The name without its extension, on two lines at most; what is left to watch under it.
             let name = e.isFolder ? e.name : e.url.deletingPathExtension().lastPathComponent
-            let lines = NightGlass.wrap(name, style: .label, width: tileWidth - 8)
+            let lines = wrapped(name, width: tileWidth - 8)
             var ty = thumb.maxY + 9
             let kept = e.isFolder ? nil : VideoPlayer.resume(for: e.url)
             for line in lines.prefix(kept == nil ? 2 : 1) {
@@ -662,19 +779,6 @@ final class FileBrowser: VRPanel {
                                     style: .caption, color: NightGlass.secondary)
             }
         }
-    }
-
-    /// Draws `image` filling `rect` (cropped to its shape), upright in the panel's flipped context.
-    private static func fill(_ ctx: CGContext, _ rect: CGRect, with image: CGImage) {
-        let scale = max(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
-        let w = CGFloat(image.width) * scale, h = CGFloat(image.height) * scale
-        ctx.saveGState()
-        ctx.clip(to: rect)
-        ctx.translateBy(x: rect.midX - w / 2, y: rect.midY + h / 2)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.restoreGState()
     }
 
     private static func clock(_ seconds: Int) -> String {

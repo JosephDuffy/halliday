@@ -586,15 +586,9 @@ if !open, passthroughForVideo {
         let window: NSWindow
         if let screen = headsetScreen {
             // Borderless, above the menu bar, on the headset's display.
-            window = HeadsetWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
+            window = Self.makeHeadsetWindow(on: screen)
             onHeadset = true
             headsetWindow = window
-            // With `screen:`, AppKit takes the rectangle as relative to that screen: a headset
-            // display at (-4000, -744) put the window at (-8000, -1488), on no screen, at 0 Hz.
-            // Its frame is set in global coordinates.
-            window.setFrame(screen.frame, display: false)
-            window.level = .screenSaver
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             log("[display] headset display found: \(screen.localizedName)")
         } else {
             // On a monitor: the desktop view (one undistorted view at the window's own resolution).
@@ -1492,6 +1486,8 @@ if !open, passthroughForVideo {
             opticalAge: handPlaces[hand].map { now - $0.exposed }, now: now)
     }
     private var handShown: [SenseControllers.Hand: (position: SIMD3<Float>, time: CFTimeInterval)] = [:]
+    /// The beam's start between the seen hand and the guessed one (`frameTick`).
+    private var beamStartSeen = false, beamStartOffset = SIMD3<Float>.zero, beamStartLast: SIMD3<Float>?, beamStartTime = 0.0
     private static let fusesHands = !CommandLine.arguments.contains("--no-hand-fusion")
     /// What the cameras add to each controller's own heading, eased, and what an
     /// intentional calibration from the game panel adds to that.
@@ -4008,10 +4004,7 @@ if !open, passthroughForVideo {
     /// eyes' size and rate, then the view, as `setDesktopMode(false)` does.
     private func adoptHeadset(_ screen: NSScreen) {
         guard headsetWindow == nil, let view, let renderer else { return }
-        let w = HeadsetWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
-        w.setFrame(screen.frame, display: false)
-        w.level = .screenSaver
-        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let w = Self.makeHeadsetWindow(on: screen)
         headsetWindow = w
         let detectedHz = Self.physicalRefreshRate(screen)
         headsetHz = detectedHz > 0 ? detectedHz : 90
@@ -4625,7 +4618,19 @@ if !open, passthroughForVideo {
             beamReach = reachTarget
             beamSurface = surfaceTarget
         }
-        var menuPointer: Saber? = Saber(start: seen ?? head.position + heading.act(senseHasPointer ? SIMD3(side * 0.20, -0.30, -0.42) : SIMD3(0.10, -0.30, -0.12)),
+        // The beam's start goes from where the cameras see the hand to the guess beside the
+        // body when the hand has been out of their sight for a moment (`PlaceTuning.unseen`),
+        // and back when it is found: glided over, not jumped.
+        let startTarget = seen ?? head.position + heading.act(senseHasPointer ? SIMD3(side * 0.20, -0.30, -0.42) : SIMD3(0.10, -0.30, -0.12))
+        if let last = beamStartLast, (seen != nil) != beamStartSeen, senseHasPointer, simd_distance(last, startTarget) < 1.5 {
+            beamStartOffset += last - startTarget
+        }
+        beamStartOffset *= exp(-Float(min(0.1, beamNow - beamStartTime)) / 0.07)
+        if simd_length(beamStartOffset) < 0.001 || !senseHasPointer { beamStartOffset = .zero }
+        beamStartSeen = seen != nil
+        beamStartLast = startTarget
+        beamStartTime = beamNow
+        var menuPointer: Saber? = Saber(start: startTarget + beamStartOffset,
                                end: head.position + pointerWorld * (beamReach ?? reachTarget),
                                landsOnSurface: landing != nil,
                                surface: beamSurface,
@@ -4671,6 +4676,9 @@ if !open, passthroughForVideo {
             // time Halliday's frames waited for other programs' work.
             let share = GPUShare.shared.take()
             if !share.isEmpty { made += " gpu-share=\(share)" }
+            // The Mac's heat and power state and Halliday's memory (SystemState.swift): what a
+            // step in the GPU's times is set against.
+            made += SystemState.shared.summary()
             // The same for the companion's Performance section.
             var facts = CompanionFrame()
             facts.framesPerSecond = shownFramesPerSecond
@@ -4879,6 +4887,22 @@ if !open, passthroughForVideo {
             : (windowManager?.windows.isEmpty != false ? "press M to pick windows · Control twice frees the mouse"
                                                        : "click a window to use it · Control twice frees the mouse")
         window.title = "\(RuntimePaths.displayName) — \(view.source.name): \(view.source.state) — \(lens) — \(mouseState)"
+    }
+}
+
+/// The window on the headset's display. A borderless window refuses the keyboard unless it says
+/// otherwise: without it, no key or click reached Halliday.
+extension AppDelegate {
+    /// Halliday's window on the headset's display: borderless, above the menu bar.
+    static func makeHeadsetWindow(on screen: NSScreen) -> HeadsetWindow {
+        let w = HeadsetWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
+        // With `screen:`, AppKit takes the rectangle as relative to that screen: a headset
+        // display at (-4000, -744) put the window at (-8000, -1488), on no screen, at 0 Hz.
+        // Its frame is set in global coordinates.
+        w.setFrame(screen.frame, display: false)
+        w.level = .screenSaver
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return w
     }
 }
 

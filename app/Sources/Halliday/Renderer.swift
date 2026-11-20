@@ -368,6 +368,11 @@ final class FrameStats: @unchecked Sendable {
     private let lock = NSLock()
     private var frames = 0, gpuTotal = 0.0, gpuMax = 0.0, cpuTotal = 0.0, cpuMax = 0.0
     private var start = CACurrentMediaTime()
+    // The headset's two passes apart (docs/COMFORT.md F3): the lens pass is the same work
+    // every frame, so when its own time on the GPU rises the GPU has become slower (heat, a
+    // power cap, another program's work in between), where a rise of the scene's alone is the
+    // scene having become heavier.
+    private var lens: [Double] = [], scene: [Double] = []
 
     func gpu(_ seconds: Double) {
         lock.lock(); defer { lock.unlock() }
@@ -376,6 +381,17 @@ final class FrameStats: @unchecked Sendable {
 
     func cpuWork(_ seconds: Double) {
         lock.lock(); defer { lock.unlock() }; cpuTotal += seconds; cpuMax = max(cpuMax, seconds)
+    }
+
+    /// The headset's two passes, each its own span on the GPU's clock. They are counted apart:
+    /// the compositor may show one scene in several refreshes, each with a lens pass of its own.
+    func scenePass(_ seconds: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if scene.count < 2000 { scene.append(seconds) }
+    }
+    func lensPass(_ seconds: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if lens.count < 2000 { lens.append(seconds) }
     }
 
     func cpu(_ seconds: Double) {
@@ -389,9 +405,18 @@ final class FrameStats: @unchecked Sendable {
         let elapsed = CACurrentMediaTime() - start
         guard elapsed >= interval, frames > 0 else { return nil }
         let n = Double(frames)
-        let line = String(format: "fps=%.1f cpu=%.2f/%.2fms gpu=%.2f/%.2fms",
+        var line = String(format: "fps=%.1f cpu=%.2f/%.2fms gpu=%.2f/%.2fms",
                           n / elapsed, cpuTotal / n * 1e3, cpuMax * 1e3, gpuTotal / n * 1e3, gpuMax * 1e3)
+        if !scene.isEmpty {
+            let s = scene.sorted()
+            line += String(format: " scene=%.2fms", s[s.count / 2] * 1e3)
+        }
+        if !lens.isEmpty {
+            let l = lens.sorted()
+            line += String(format: " lens=%.2f/%.2fms", l[l.count / 2] * 1e3, l[0] * 1e3)
+        }
         frames = 0; gpuTotal = 0; gpuMax = 0; cpuTotal = 0; cpuMax = 0; start = CACurrentMediaTime()
+        lens.removeAll(keepingCapacity: true); scene.removeAll(keepingCapacity: true)
         return line
     }
 }
@@ -1327,7 +1352,7 @@ final class Renderer {
         let epoch = presentationClock.epoch, latch = lateLatch, feedback = displayPulseFeedback
         presenter.configureRefresh(displayPulseDriver, offsetNs: displayPulseOffsetNs, epoch: epoch,
             output: output ?? .init(layer: layer, presenting: nil), lens: lens, latch: latch, pose: pose,
-            feedback: feedback, submitted: { stats.cpu($0) }, completed: { _, duration in stats.gpu(duration) })
+            feedback: feedback, submitted: { stats.cpu($0) }, completed: { _, duration in stats.gpu(duration); if duration > 0 { stats.lensPass(duration) } })
         displayPulseDriver.pulseIfUnclocked(startedNs: Int64(begin * 1e9), targetNs: lateTargetNs)
         guard let ticket else { return true } // lens repeat requires no new scene
         guard let cb = queue.makeCommandBuffer() else {
@@ -1356,7 +1381,10 @@ final class Renderer {
         cb.label = "Admitted compositor scene"
         cb.addCompletedHandler { cb in
             let successful = encoded && cb.status == .completed && cb.gpuEndTime > 0
-            if successful && cb.gpuEndTime > cb.gpuStartTime { stats.gpu(cb.gpuEndTime - cb.gpuStartTime) }
+            if successful && cb.gpuEndTime > cb.gpuStartTime {
+                stats.gpu(cb.gpuEndTime - cb.gpuStartTime)
+                stats.scenePass(cb.gpuEndTime - cb.gpuStartTime)
+            }
             presenter.completed(ticket, scene: successful ? completedScene.ending(at: cb.gpuEndTime,
                 gpuTime: cb.gpuEndTime > cb.gpuStartTime ? cb.gpuEndTime - cb.gpuStartTime : 0) : nil)
             sceneCompleted?(successful, cb.gpuEndTime)

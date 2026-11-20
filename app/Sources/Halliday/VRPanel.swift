@@ -141,6 +141,7 @@ class VRPanel {
     private var easing = false
     /// When the panel must redraw next by itself (a caret's blink), if sooner than anything else.
     private var redrawAt: Double?
+    private var redrawRegion: CGRect?
 
     /// A value that eases toward `target` ("quick", 120 ms; `time` for others), for things that
     /// slide (a toggle's knob, the selected segment, a list's offset). The first value is the
@@ -181,6 +182,16 @@ class VRPanel {
     /// Asks for a redraw at `time` (`CACurrentMediaTime`), e.g. when a caret blinks.
     func redraw(at time: Double) {
         if redrawAt.map({ time < $0 }) ?? true { redrawAt = time }
+        redrawRegion = nil
+        Self.live.add(self)
+    }
+
+    /// The same for what changes in one place alone (a tile's picture taking its turn): only
+    /// `region` (dmm) is redrawn then. A whole redraw asked for meanwhile stays whole.
+    func redraw(at time: Double, region: CGRect) {
+        let whole = redrawAt != nil && redrawRegion == nil
+        if redrawAt.map({ time < $0 }) ?? true { redrawAt = time }
+        redrawRegion = whole ? nil : (redrawRegion?.union(region) ?? region)
         Self.live.add(self)
     }
 
@@ -523,7 +534,10 @@ class VRPanel {
             if panel.easing, panel.isVisible { panel.setNeedsDisplay() }
             if let at = panel.redrawAt, now >= at {
                 panel.redrawAt = nil
-                if panel.isVisible { panel.setNeedsDisplay() } // a hidden panel's caret stops until it is shown
+                let region = panel.redrawRegion
+                panel.redrawRegion = nil
+                // A hidden panel's caret stops until it is shown.
+                if panel.isVisible { if let region { panel.setNeedsDisplay(region: region) } else { panel.setNeedsDisplay() } }
             }
             if panel.dirty { panel.display() }
         }

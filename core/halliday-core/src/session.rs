@@ -650,6 +650,7 @@ mod usb {
             for stream in [Stream::Status, Stream::Slam] {
                 let (headset, alive) = (&headset, &alive);
                 s.spawn(move || {
+                    crate::time::make_thread_interactive();
                     let mut buf = vec![0u8; READ_BUFFER_SIZE];
                     while shared.running() && alive.load(Ordering::Acquire) {
                         let read = match stream {

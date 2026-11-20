@@ -24,6 +24,28 @@ pub fn host_time_ns() -> i64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
+/// Makes the calling thread one of those the user is waiting on (macOS's "user interactive"
+/// class; nothing elsewhere).
+///
+/// Why: the threads that read the headset's IMU and SLAM streams were started with no class at
+/// all, so under load macOS could run them after work that matters less, and a pose asked for by
+/// the renderer (which is in that class) could wait on a lock one of them held (docs/COMFORT.md,
+/// C2.7). Not real-time scheduling: they read and parse, a few microseconds a packet.
+pub fn make_thread_interactive() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: a libc call on the calling thread with constant arguments; failing changes
+        // nothing.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
