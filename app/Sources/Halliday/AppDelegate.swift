@@ -4490,6 +4490,9 @@ if !open, passthroughForVideo {
         // WebXR pages follow the head: every frame during an immersive session, ~10 Hz otherwise so
         // reference spaces created on entering VR already start from the real pose.
         windowManager?.capturesEveryFrame = browser?.xrActive == true
+        // A video playing in a page is drawn by another process, not in the page's own layers:
+        // that window is captured while it plays (PagePicture.swift).
+        for b in browsers { windowManager?.setCaptured(b.window, b.bestVideo?.playing == true) }
         if let browser, browser.xrActive || CACurrentMediaTime() - lastIdlePosePush > 0.1 {
             let id = nextPoseID
             nextPoseID = nextPoseID &+ 1 == 0 ? 1 : nextPoseID &+ 1
@@ -4669,6 +4672,7 @@ if !open, passthroughForVideo {
             var made = " layers=\(renderer.layers.count)"
             let captured: (count: Int, megapixels: Double) = windowManager?.takeCaptureStats() ?? (0, 0)
             if captured.count > 0 { made += String(format: " captures=%d (%.0f MP)", captured.count, captured.megapixels) }
+            if let pages = windowManager?.takePageCount(), pages > 0 { made += " pages=\(pages)" }
             if passthrough { made += " passthrough" }
             if video?.isOpen == true { made += " video" }
             if game?.isPresenting == true { made += " game" }

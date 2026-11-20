@@ -45,6 +45,11 @@ final class MacWindow {
     /// shows the window's region of the virtual display's capture.
     var stream: CaptureStream?
     var picture: CapturedTexture?
+    /// One of Halliday's own windows, drawn from its own layers and not captured (PagePicture.swift).
+    var page: PagePicture?
+    /// Captured after all, for now: what its layers don't hold is showing (a video playing in the
+    /// page is drawn by another process).
+    var captureInstead = false
     var hasOwnPicture = false
     /// When its capture was last copied for the GPU (`WindowManager.updateTexture`).
     var lastCapture = 0.0
@@ -419,7 +424,12 @@ final class WindowManager {
             log("[windows] at most \(maxWindows) windows in VR; send one back first")
             return false
         }
-        guard let area = await windowArea(), await startDisplayCapture() else { return false }
+        guard let area = await windowArea() else { return false }
+        // Drawn from its own layers, it needs no capture: none is started until something
+        // else asks for one (a menu, an immersive page), so macOS's recording indicator stays
+        // off the headset's display (PagePicture.swift).
+        let page = PagePicture.enabled ? window.contentView.flatMap { v in v.layer != nil ? PagePicture(view: v, device: renderer.device, queue: renderer.commandQueue) : nil } : nil
+        if page == nil { guard await startDisplayCapture() else { return false } }
         let size = window.frame.size
         let placements = layOut(windows.map(\.frame.size) + [size], in: area)
         guard let frame = placements.last else { return false }
@@ -431,6 +441,8 @@ final class WindowManager {
                               width: Float(frame.width) * metersPerPoint)
         let mw = MacWindow(windowID: id, pid: ProcessInfo.processInfo.processIdentifier, appName: appName, title: title,
                            layer: layer, frame: frame, originalFrame: frame, ax: nil, own: window)
+        mw.page = page
+        if page != nil { layer.presence = 0 } // nothing to show until its first picture
         setRegion(of: layer, to: frame)
         layer.cornerPixels = Self.windowCornerPixels
         mw.layer.appear() // it fades in
@@ -543,6 +555,16 @@ final class WindowManager {
         let changes = displayStream?.takeChanges() ?? []
         let bounds = display?.bounds
         for w in windows {
+            if isDirect(w) {
+                if w.stream != nil { w.stopCapture() }
+                continue
+            }
+            if w.page != nil {
+                // One of Halliday's own, captured for now: a capture of its own, and its last
+                // picture from its layers until that delivers.
+                if w.stream == nil, !w.captureStarting { startWindowCapture(w) }
+                continue
+            }
             if w.stream == nil, let b = bounds, b.width > 0, b.height > 0 {
                 // Well inside the window: its edges and shadow change as it is placed or moved.
                 let inside = w.frame.insetBy(dx: min(24, w.frame.width / 4), dy: min(24, w.frame.height / 4))
@@ -638,6 +660,21 @@ final class WindowManager {
     private var captureTurn = 0
     private var lastDisplayCapture = 0.0
     private var captureCount = 0, captureMegapixels = 0.0
+    private var displayStarting = false, displayUnneededSince: Double?
+    /// Pictures drawn from windows' own layers since `takePageCount` (the `[stat]` line).
+    private var pageCount = 0
+    func takePageCount() -> Int { defer { pageCount = 0 }; return pageCount }
+
+    /// Drawn from its own layers now (not while an immersive page presents, whose frames are
+    /// read from the capture, nor while it is marked to be captured).
+    private func isDirect(_ w: MacWindow) -> Bool { w.page != nil && !capturesEveryFrame && !w.captureInstead }
+
+    /// One of Halliday's own windows is to be captured for now (or no longer).
+    func setCaptured(_ window: NSWindow, _ on: Bool) {
+        guard let w = windows.first(where: { $0.own === window }), w.captureInstead != on else { return }
+        w.captureInstead = on
+        log("[windows] \(w.appName): \(on ? "captured for now (a video plays in the page)" : "from its own layers again")")
+    }
     /// The captures copied since the last call and their size in megapixels (for the log's
     /// `[stat]` line: what the windows cost the GPU).
     func takeCaptureStats() -> (count: Int, megapixels: Double) {
@@ -664,6 +701,29 @@ final class WindowManager {
         }
         // All the windows' new frames are copied in one blit pass.
         var blit: MTLBlitCommandEncoder?
+        // Halliday's own windows from their own layers; captured after all while an immersive
+        // page presents (its frames are read from the capture).
+        for w in windows {
+            guard let page = w.page else { continue }
+            let direct = isDirect(w)
+            page.setActive(direct)
+            guard direct else { continue }
+            guard let texture = page.update(blit: {
+                if blit == nil { blit = cb.makeBlitCommandEncoder() }
+                return blit
+            }) else { continue }
+            if !w.hasOwnPicture || w.layer.texture !== texture {
+                if !w.hasOwnPicture { log("[windows] \(w.appName): drawn from its own layers, no capture") }
+                w.hasOwnPicture = true
+                w.awaitingDisplay = false
+                w.layer.textureWidthOverride = nil
+                w.layer.texture = texture
+                w.layer.uvRect = SIMD4(0, 0, 1, 1)
+                w.layer.aspect = Float(w.frame.height / w.frame.width)
+                if w.layer.presence == 0 { w.layer.appear() }
+            }
+            pageCount += page.takeCount()
+        }
         for (index, w) in windows.enumerated() {
             guard let stream = w.stream, let target = w.picture, due(w.lastCapture, turn: index),
                   let frame = stream.takeNewFrameAndContent() else { continue }
@@ -692,8 +752,33 @@ final class WindowManager {
         blit?.endEncoding() // before the display's copy below, which opens a pass of its own
         // The virtual display's capture is only copied while something shows a region of it (a
         // frame that arrives meanwhile waits: the next popup starts from the newest one).
-        let displayNeeded = !popups.isEmpty || capturesEveryFrame || windows.contains(where: { !$0.hasOwnPicture })
+        let displayNeeded = !popups.isEmpty || capturesEveryFrame || windows.contains(where: { !$0.hasOwnPicture && $0.page == nil })
         displayStream?.setIdle(!displayNeeded)
+        // With windows drawn from their own layers the display's capture is not kept idle but
+        // ended when nothing needs it (an idle one still brings the recording indicator), and
+        // started when something does.
+        if windows.contains(where: { $0.page != nil }) {
+            if displayNeeded {
+                displayUnneededSince = nil
+                if displayStream == nil, !displayStarting {
+                    displayStarting = true
+                    Task { @MainActor [weak self] in
+                        let started = await self?.startDisplayCapture() ?? false
+                        self?.displayStarting = false
+                        log("[capture] virtual display: \(started ? "started (something shows it)" : "couldn't be started")")
+                    }
+                }
+            } else if displayStream != nil {
+                let since = displayUnneededSince ?? now
+                displayUnneededSince = since
+                if now - since > 2 {
+                    displayStream?.stop()
+                    displayStream = nil
+                    displayUnneededSince = nil
+                    log("[capture] virtual display: ended (nothing shows it)")
+                }
+            }
+        }
         guard displayNeeded, due(lastDisplayCapture, turn: 1),
               let stream = displayStream, let target = displayTexture, let pixels = stream.takeNewFrame() else { return }
         // An idle stream's small frames are never shown; nor is one made before it woke.
