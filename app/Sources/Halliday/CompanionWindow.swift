@@ -588,6 +588,10 @@ private struct OverviewPane: View {
             }
             .controlSize(.large)
         }
+        if let new = updates.whatsNew { CompanionCard(title: "What's new in Halliday \(new.version)") {
+            ReleaseNotesView(markdown: new.notes)
+            Button("Got it") { updates.dismissWhatsNew() }.controlSize(.large)
+        } }
         if updates.available { CompanionCard(title: "Updates") {
             FactRow(symbol: "app.badge", title: "Halliday", value: "Version \(updates.version)")
             Toggle(isOn: Binding(get: { updates.automatic }, set: { updates.setAutomatic($0) })) {
@@ -604,6 +608,7 @@ private struct OverviewPane: View {
                     Spacer()
                     Button("Install…") { updates.checkNow() }.controlSize(.large).buttonStyle(.borderedProminent)
                 }
+                if let notes = updates.waitingNotes { ReleaseNotesView(markdown: notes) }
             } else {
                 Button { updates.checkNow() } label: { Label("Check for updates", systemImage: "arrow.triangle.2.circlepath") }
                     .controlSize(.large)
@@ -1115,5 +1120,54 @@ private struct ControlsPane: View {
                 }
             }
         }
+    }
+}
+
+/// A release's notes, written in Markdown for the update feed (`make appcast NOTES=FILE`): headings
+/// in bold, list items with a bullet, the rest of each line as inline Markdown (bold, italics,
+/// code, links). Enough for release notes; nothing in them is fetched (a link only opens when
+/// clicked, in the browser).
+struct ReleaseNotesView: View {
+    let markdown: String
+
+    private enum Line { case heading(String), item(String), text(String), gap }
+
+    private var lines: [Line] {
+        var out: [Line] = []
+        for raw in markdown.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                if case .gap? = out.last {} else if !out.isEmpty { out.append(.gap) }
+            } else if line.hasPrefix("#") {
+                out.append(.heading(String(line.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespaces)))
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                out.append(.item(String(line.dropFirst(2))))
+            } else {
+                out.append(.text(line))
+            }
+        }
+        return out
+    }
+
+    private func inline(_ text: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return Text((try? AttributedString(markdown: text, options: options)) ?? AttributedString(text))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                switch line {
+                case .heading(let text): inline(text).font(.headline).padding(.top, 2)
+                case .item(let text):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); inline(text) }
+                case .text(let text): inline(text)
+                case .gap: Spacer().frame(height: 4)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
     }
 }

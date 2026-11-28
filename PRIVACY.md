@@ -45,7 +45,7 @@ Everything Halliday keeps is a plain file in your user folder. Nothing is synced
 | Halliday's OpenXR runtime for Windows VR games and the small router in front of it, and a status file the router reads to choose between Halliday and the runtime a game used before (whether Halliday is ready, whether the headset is worn; nothing else) | `~/Library/Application Support/Halliday/OpenVR/`, its `runtime-policy.json` and `AutoOpenXR/` |
 | Pointing a CrossOver bottle at that runtime, only when you ask: the OpenXR runtime key in the bottle's own registry, and a receipt of what it held before, which removing Halliday from the bottle puts back | `halliday-openxr-state.json` in that bottle |
 | MKV files repacked for playing | `~/Library/Caches/Halliday/Repacked/` |
-| Whether update checks are on and when the last one was; an update you chose to install, until it is in place | Halliday's preferences, and `~/Library/Caches/app.halliday.Halliday/org.sparkle-project.Sparkle/` |
+| Whether update checks are on and when the last one was; an update you chose to install, until it is in place, and its notes, until you have read them in the companion | Halliday's preferences, and `~/Library/Caches/app.halliday.Halliday/org.sparkle-project.Sparkle/` |
 | Cookies and data of the sites you visit (as in any browser) | WebKit's store for Halliday, under `~/Library/WebKit/` and `~/Library/Caches/` |
 | A log of what Halliday did, for fixing problems (app names and window titles, the hosts of VR pages, notices, which programs used the GPU) | `~/Library/Logs/Halliday.log`, and the run before as `Halliday.previous.log` |
 | Headset recordings, only if you make one with `halliday-probe -r` | where you choose |
@@ -118,7 +118,8 @@ on your Mac.
   browser. Nothing about you or your Mac goes with it (the updater, Sparkle, can send a profile of
   the Mac, and Halliday turns that off). When an update is found, Halliday asks you first, then
   downloads it from GitHub and installs it only if it carries both its own signature and Apple's
-  notarization.
+  notarization. What an update changes (its release notes) comes inside that same feed, so
+  showing it fetches nothing more; the link to the full history opens only if you click it.
 
 ## How this is kept true
 

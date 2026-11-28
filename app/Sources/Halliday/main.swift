@@ -38,6 +38,14 @@ if let i = arguments.firstIndex(of: "--openxr-panel-bridge-snapshot"), i + 1 < a
     MainActor.assumeIsolated { runOpenXRBridgeSnapshot(path: arguments[i + 1], arguments: arguments) }
     exit(0)
 }
+if let i = arguments.firstIndex(of: "--release-notes-snapshot"), i + 2 < arguments.count {
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        CompanionSnapshot.releaseNotes(arguments[i + 1], to: arguments[i + 2])
+    }
+    exit(0)
+}
 if let i = arguments.firstIndex(of: "--native-openxr-ui-snapshot"), i + 1 < arguments.count {
     MainActor.assumeIsolated {
         _ = NSApplication.shared

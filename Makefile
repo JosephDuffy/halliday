@@ -188,7 +188,8 @@ notarize:
 
 # Sparkle's update feed for the notarized DMG, signed with the releaser's key (tools/make-appcast.sh).
 appcast:
-	tools/make-appcast.sh
+	@test -n "$(NOTES)" || { echo "make appcast NOTES=FILE (the release's notes, in Markdown: the update's window shows them)"; exit 1; }
+	tools/make-appcast.sh "$(NOTES)"
 
 # The GitHub release with the DMG and the feed (tools/publish.sh): NOTES=FILE, the release's notes.
 publish:

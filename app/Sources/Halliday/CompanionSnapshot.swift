@@ -38,6 +38,25 @@ enum CompanionSnapshot {
         }, to: "\(prefix)-controllers.png", size: CGSize(width: 700, height: 380))
     }
 
+    /// A release's notes as the companion shows them after the update (`--release-notes-snapshot
+    /// NOTES.md OUT.png`): for checking a release's notes before `make appcast` puts them in the feed.
+    static func releaseNotes(_ notesPath: String, to path: String) {
+        guard let notes = try? String(contentsOfFile: notesPath, encoding: .utf8) else {
+            print("can't read \(notesPath)"); return
+        }
+        // The bare binary has no Info.plist of its own: the repository's says the version.
+        let plist = NSDictionary(contentsOfFile: "app/Info.plist")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? plist?["CFBundleShortVersionString"] as? String ?? "?"
+        render(VStack(alignment: .leading) {
+            CompanionCard(title: "What's new in Halliday \(version)") {
+                ReleaseNotesView(markdown: notes)
+                Button("Got it") {}.controlSize(.large)
+            }
+            Spacer(minLength: 0)
+        }.padding(24), to: path, size: CGSize(width: 720, height: 420))
+    }
+
     /// Inspect the native runtime picker without starting the app, a host or a game.
     static func nativeOpenXR(to path: String) {
         render(nativeOpenXRSnapshotView(), to: path,
