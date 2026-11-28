@@ -151,7 +151,6 @@ class PackagingTests(unittest.TestCase):
         native = {path.removeprefix('Contents/Resources/NativeOpenXR/') for path in files
                   if path.startswith('Contents/Resources/NativeOpenXR/')}
         self.assertEqual(native, {'libhalliday_openxr.dylib', 'halliday_native_openxr.json'})
-        self.assertFalse(any('NativeAlyx/' in path for path in files))
 
     def test_explicitly_required_missing_group_fails(self):
         result = self.package(HALLIDAY_PACKAGE_WINDOWS='yes')

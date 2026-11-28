@@ -87,9 +87,12 @@ $(APP): $(BUILD)/halliday $(VRCLIENT) LICENSE THIRD-PARTY.md tools/collect-licen
 	ditto --norsrc --noextattr $(SPARKLE) $(APP)/Contents/Frameworks/Sparkle.framework
 	rm -rf $(APP)/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices $(APP)/Contents/Frameworks/Sparkle.framework/XPCServices
 	xattr -cr $(APP)/Contents/Frameworks/Sparkle.framework
+	codesign --force --options runtime --sign "$(SIGN_ID)" $(APP)/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate
+	codesign --force --options runtime --sign "$(SIGN_ID)" $(APP)/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app
+	codesign --force --options runtime --sign "$(SIGN_ID)" $(APP)/Contents/Frameworks/Sparkle.framework
 	cp $(BUILD)/halliday $(APP)/Contents/MacOS/halliday
 	xattr -cr $(APP)
-	codesign --force --sign "$(SIGN_ID)" --entitlements app/Halliday-dev.entitlements "$(APP)"
+	codesign --force --options runtime --entitlements app/Halliday-dev.entitlements --sign "$(SIGN_ID)" "$(APP)"
 
 app: $(APP)
 

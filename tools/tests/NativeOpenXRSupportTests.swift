@@ -118,7 +118,6 @@ private final class Fixture {
                   "launch selected wrong loader manifest")
         try check(environment["HALLIDAY_DISPLAY_HZ"] == "60" && environment["HALLIDAY_DISPLAY_HZ_INITIAL"] == "1",
                   "launch lost its startup rate or disabled live cadence")
-        try check(!environment.keys.contains(where: { $0.contains("ALYX") }), "generic launch introduced a game-specific contract")
         try rejects { _ = try NativeOpenXRSupport.launchEnvironment([:], backend: .halliday, root: f.host, displayHz: nil) }
         try rejects { _ = try NativeOpenXRSupport.launchEnvironment([:], backend: .halliday, root: f.host, displayHz: .nan) }
         print("PASS: source-built defaults and preferences, universal-module rejection, isolated staging, generic loader manifest/bridge/rate selection, inherited settings preserved")

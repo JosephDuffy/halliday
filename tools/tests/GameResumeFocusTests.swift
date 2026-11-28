@@ -64,9 +64,9 @@ import Foundation
             dashboard: false, frontmostPID: 888, targetPID: 43278)) // user chose another app
         precondition(!request.accepts(producer: re8, revision: 4, presenting: false,
             dashboard: false, frontmostPID: 777, targetPID: 43278)) // stopped game
-        let native = GameResumeFocus.Producer(name: "Alyx", pid: 9000, nativePID: 9000, lease: "native1")
-        let alyx = candidate(9000, 1, "/fixture/alyx_host")
-        precondition(GameResumeFocus.select(producer: native, candidates: [game, alyx])?.identity.pid == 9000)
+        let native = GameResumeFocus.Producer(name: "NativeGame", pid: 9000, nativePID: 9000, lease: "native1")
+        let nativeHost = candidate(9000, 1, "/fixture/native_host")
+        precondition(GameResumeFocus.select(producer: native, candidates: [game, nativeHost])?.identity.pid == 9000)
         precondition(GameResumeFocus.image(command: "A:\\SteamLibrary\\Black Mesa\\bms.exe -steam")
             == "A:\\SteamLibrary\\Black Mesa\\bms.exe")
         precondition(GameResumeFocus.image(command: "C:\\Wine\\winewrapper.exe --start A:\\Games\\re8.exe")
