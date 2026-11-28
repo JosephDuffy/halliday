@@ -640,10 +640,12 @@ if !open, passthroughForVideo {
                 if self?.headsetDisplayNow == nil {
                     self?.preferredRefreshKey = nil
                     self?.refreshSwitchTask?.cancel()
+                    self?.headsetDisplayLeft(settled: false)
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated {
                 guard let self else { return }
+                self.headsetDisplayLeft(settled: true)
                 if self.headsetWindow != nil, let screen = self.headsetDisplayNow {
                     self.adoptHeadsetRefresh(Self.physicalRefreshRate(screen), screen: screen)
                 }
@@ -3744,27 +3746,7 @@ if !open, passthroughForVideo {
         pointerEngaged = false
         if passthrough { togglePassthrough() }
         if on {
-            let window = desktopWindow ?? {
-                let w = PreviewWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
-                                      styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-                w.isReleasedWhenClosed = false
-                w.isRestorable = false
-                w.collectionBehavior = [.moveToActiveSpace, .fullScreenNone]
-                if let zoom = w.standardWindowButton(.zoomButton) {
-                    zoom.target = self
-                    zoom.action = #selector(toggleFillScreen)
-                }
-                // Its red button goes back to the headset: Halliday itself keeps running.
-                desktopCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
-                    Task { @MainActor in self?.setDesktopMode(false) }
-                }
-                if let main = NSScreen.screens.first(where: { $0 != screen }) ?? NSScreen.main {
-                    let f = main.visibleFrame
-                    w.setFrameOrigin(NSPoint(x: f.midX - w.frame.width / 2, y: f.midY - w.frame.height / 2))
-                }
-                desktopWindow = w
-                return w
-            }()
+            let window = makeDesktopWindow(awayFrom: screen)
             // The view leaves the headset's window (which stays, black) for the Mac's screen,
             // paced by that screen and looked around with the mouse.
             let black = NSView(frame: headsetWindow.contentLayoutRect)
@@ -3803,6 +3785,75 @@ if !open, passthroughForVideo {
         updateTitle()
         companion?.model.refresh()
     }
+    /// The window on the Mac's own screen that shows Halliday in desktop mode, made once and kept.
+    private func makeDesktopWindow(awayFrom screen: NSScreen?) -> PreviewWindow {
+        if let desktopWindow { return desktopWindow }
+        let w = PreviewWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.isRestorable = false
+        w.collectionBehavior = [.moveToActiveSpace, .fullScreenNone]
+        if let zoom = w.standardWindowButton(.zoomButton) {
+            zoom.target = self
+            zoom.action = #selector(toggleFillScreen)
+        }
+        // Its red button goes back to the headset: Halliday itself keeps running. (With the
+        // headset gone there is none to go back to, and the window only closes.)
+        desktopCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.setDesktopMode(false) }
+        }
+        if let main = NSScreen.screens.first(where: { $0 != screen }) ?? NSScreen.main {
+            let f = main.visibleFrame
+            w.setFrameOrigin(NSPoint(x: f.midX - w.frame.width / 2, y: f.midY - w.frame.height / 2))
+        }
+        desktopWindow = w
+        return w
+    }
+
+    /// The headset's display went away (unplugged or switched off). macOS moves the headset's
+    /// borderless window onto the Mac's screen, where it covered everything, stopped drawing
+    /// (it was paced by the display that left) and kept the mouse captured: no click reached the
+    /// Mac. So the mouse is let go at once, and once the display is still gone a second later
+    /// (a change of the headset's refresh rate can drop it for a moment) Halliday comes to a
+    /// window on the Mac's screen with what is open, as desktop mode does. A headset that comes
+    /// back is taken on again by `lookForHeadset`.
+    private func headsetDisplayLeft(settled: Bool) {
+        guard headsetWindow != nil, headsetDisplayNow == nil else { return }
+        if !settled {
+            mouseOwner.stop(reason: "the headset's display left")
+            setPointerLock(false)
+            pointerEngaged = false
+            // The window ignores the mouse, so the Mac's clicks pass through it meanwhile.
+            headsetWindow?.ignoresMouseEvents = true
+            log("[display] the headset's display left: the mouse is free")
+            return
+        }
+        guard let view, let renderer, let headsetWindow else { return }
+        if passthrough { togglePassthrough() }
+        let window = makeDesktopWindow(awayFrom: nil)
+        view.headsetDisplay = nil
+        renderer.desktopView = true
+        view.source = mouse
+        headsetWindow.contentView = nil
+        headsetWindow.orderOut(nil)
+        self.headsetWindow = nil
+        window.contentView = view
+        onHeadset = false
+        desktopMode = false
+        self.window = window
+        if CommandLine.arguments.contains("--no-activate") { window.orderFront(nil) } else {
+            raiseSceneWindowForDesktopInput()
+            activateSceneApplication()
+            showCompanion(activating: false)
+        }
+        window.makeFirstResponder(view)
+        log("[display] the headset is gone: Halliday is in a window on the Mac's screen; it goes back when the headset is connected again")
+        notify("\(Headsets.current.shortName) disconnected: Halliday is on your Mac's screen", kind: .warning)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.recenterUI() }
+        updateTitle()
+        companion?.model.refresh()
+    }
+
     private var shownFramesPerSecond = 0.0
     private var frameFacts = CompanionFrame()
     private var lastFrameFactsAt = 0.0
