@@ -1744,6 +1744,10 @@ if !open, passthroughForVideo {
             handCameraProfilePolled = -.infinity
             handFisheyeAlignment = .zero
             handExposure = -1
+            // The session forgets the camera mode when the link drops (its reads fail), so the
+            // mode is asked for again once the headset is back: the cameras stayed off after a
+            // reconnection, and with them the controllers' places.
+            cameraStarted = false
             return
         }
         guard let mode = Self.cameraMode ?? (passthrough ? (Self.wideCameras ? 0x10 : 1) : nil) else { return }
@@ -1829,7 +1833,9 @@ if !open, passthroughForVideo {
         for view in 0..<4 {
             guard let v = headset.cameraView(view) else { continue }
             let leds = v.spots.filter { $0.area >= 4 && $0.area <= 400 }
-            parts.append("view \(view): \(v.frames - cameraFrames[view]) frames, \(v.spotCount) spots (\(leds.count) LED-sized)")
+            // The session counts again from zero after a reconnection.
+            let frames = v.frames >= cameraFrames[view] ? v.frames - cameraFrames[view] : v.frames
+            parts.append("view \(view): \(frames) frames, \(v.spotCount) spots (\(leds.count) LED-sized)")
             cameraFrames[view] = v.frames
         }
         log("[cameras] " + (parts.isEmpty ? "no frames yet" : parts.joined(separator: " · ")))
