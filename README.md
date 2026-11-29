@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="144" height="144" alt="Halliday's icon: frosted glass VR goggles on a blue tile">
+  <img src="docs/images/icon.png" width="144" height="144" alt="Halliday's icon: a dark VR headset with a fabric strap on a light tile">
 </p>
 
 <h1 align="center">Halliday</h1>
@@ -123,17 +123,28 @@ or the button under the visor, to see your room through the headset's cameras in
 
 ### VR games
 
-Halliday ships its own **OpenVR runtime** for Windows games. A game started from GameHub loads it
-instead of SteamVR's, believes it is on SteamVR with two Vive controllers, and sends its frames to
-Halliday, which shows them in the headset with its own head tracking. It does the rest of a VR
-compositor's job too: the game's floating menus and overlays (which take the pointer), its loading
-sky, its fades, focus and quit. Frames reach Halliday through a window it captures, so a frame
-costs the game well under a millisecond.
+Halliday ships its own **OpenVR runtime** for Windows games. A game started from GameHub or
+CrossOver loads it instead of SteamVR's, believes it is on SteamVR with two Vive controllers, and
+sends its frames to Halliday, which shows them in the headset with its own head tracking. It does
+the rest of a VR compositor's job too: the game's floating menus and overlays (which take the
+pointer), its loading sky, its fades, focus and quit. Frames reach Halliday through a window it
+captures, so a frame costs the game well under a millisecond. Built with `make vr-modules`,
+Halliday also has a **Windows OpenXR runtime** for games that speak OpenXR (Direct3D 11 and 12,
+Vulkan), and a router that sends each game to Halliday or to the runtime it had before.
 
-The **Games** app lists the VR games installed in GameHub, sets each one up for Halliday in one
-step (and undoes it just as easily), and starts them. **Esc**, or the PS button, brings Halliday
-up over a running game: the game pauses, its world stays around you dimmed and blurred, and a bar
-offers Back, Recenter, Quit, the volume, the floor's height and the headset's brightness.
+The **Games** app lists the VR games installed in GameHub or CrossOver (or added by hand), sets
+each one up for Halliday in one step (and undoes it just as easily), and starts them. A game's
+picture can be rendered smaller and scaled up with AMD's FSR 1, sharpened, and cropped at the
+outer edges the lenses barely show; the headset runs at 90 or 120 Hz, and a game too heavy for
+the full rate can run at half of it (always, or only when it falls behind) while the head and
+the controllers stay at full rate. Optional: Spacewarp, which makes the frame between two of the
+game's from the motion between them, and an overlay with the game's and the display's frame
+rates. The game's sound plays in the headset, and an OpenXR game's vibrations reach the Sense
+controllers.
+
+**Esc**, or the PS button, brings Halliday up over a running game: the game pauses, its world
+stays around you dimmed and blurred, and a bar offers Back, Recenter, Quit, the volume, the
+floor's height and the headset's brightness.
 
 <p align="center">
   <img src="docs/images/games.jpg" width="49%" alt="The Games app with example entries: the VR games found in GameHub, each with its state, and the chosen game with Play, Open GameHub and Undo set-up">
@@ -172,6 +183,8 @@ A window on the Mac's own screen for what is easier with the headset off: the he
 controllers' state, every setting, the Quest apps and extensions you installed, the games' set-up, the Mac's
 windows to bring in, a live performance chart against the display's budget, and the full list of
 controls. From it Halliday moves between the headset and the Mac's screen without a restart.
+Updates are off until you turn them on; when one comes, the companion shows what it brings, and
+after installing it, what is new.
 
 The first time, it walks you through setting up: the headset, the two permissions and why each is
 needed, seated or standing and the place to stand in, and the controls you'll use most.
@@ -207,8 +220,9 @@ games and Quest apps all work today. It is young: expect rough edges. A signed a
 [Releases](https://github.com/ThiagoTelho/halliday/releases) page, and it builds from source in
 a few minutes.
 
-Still open: controller tracking at the edges of the view and in fast movement, haptics, sound
-through the headset, curved panels, and comfort tuning of sizes and distances.
+Still open: controller tracking at the edges of the view and in fast movement, vibration in
+OpenVR games, Mac windows that cost the headset frames while their picture keeps changing, curved
+panels, and comfort tuning of sizes and distances.
 
 | Area | State |
 |---|---|
@@ -217,9 +231,10 @@ through the headset, curved panels, and comfort tuning of sizes and distances.
 | Sense controllers: position from the cameras | 🟡 live, being refined |
 | Passthrough | ✅ the bottom cameras' wide fisheyes |
 | Mac windows, browser, WebXR, video, built-in apps | ✅ |
-| Windows VR games (OpenVR, under Wine through GameHub) | ✅ OpenGL and Direct3D 11 games |
+| Windows VR games (OpenVR, under Wine through GameHub or CrossOver) | ✅ OpenGL and Direct3D 11 games |
+| Windows VR games (OpenXR) | 🟡 Direct3D 11 and 12, Vulkan; built with `make vr-modules`, not in the release yet |
 | Quest apps (OpenXR, through Klepton) | 🟡 working, young |
-| OpenXR for native Mac apps | 🟡 Metal sessions through the Khronos loader |
+| OpenXR for native Mac apps | 🟡 Metal and Vulkan sessions through the Khronos loader |
 
 ## How it works
 
@@ -232,6 +247,7 @@ through the headset, curved panels, and comfort tuning of sizes and distances.
                          ├─ video player: AVFoundation → Metal, 360° / 180° / fisheye / flat, 2D or 3D
                          └─ apps and games: a shared-memory bridge
                               ├─◄─► vrclient_x64.dll (Rust, no_std): Windows games under Wine, in place of SteamVR
+                              ├─◄─► Halliday's Windows OpenXR runtime (C++): OpenXR games under Wine
                               └─◄─► libhalliday_openxr.dylib (Rust): OpenXR apps, Quest apps through Klepton
 ```
 
@@ -243,7 +259,8 @@ through the headset, curved panels, and comfort tuning of sizes and distances.
   from Rust with no Windows SDK. It answers OpenVR's interfaces in every version the games tested
   ask for (as C++ objects and C function tables), reads the eye images from Direct3D 11 or OpenGL,
   and presents them to a window that Halliday captures. A copy through the shared file is the
-  fallback.
+  fallback. Games that speak OpenXR get Halliday's Windows OpenXR runtime instead (C++, built on
+  the Mac with LLVM-MinGW), on the same bridge.
 - **Headsets are adapters.** Everything Halliday knows about one model of headset (how to
   recognise its display, its optics and lens correction, how its panel lights, its cameras, how
   to open its tracking, what it needs) lives in one adapter
@@ -251,7 +268,7 @@ through the headset, curved panels, and comfort tuning of sizes and distances.
   core. The PS VR2 is the first. Adding a headset means a driver and an adapter, not changes
   across the app: the file's header says how.
 - **OpenXR applications** load `libhalliday_openxr.dylib`, Halliday's own OpenXR runtime for
-  macOS with Metal swapchains, through the Khronos loader or directly. Klepton's MoltenVR fork loads it to
+  macOS with Metal or Vulkan swapchains, through the Khronos loader or directly. Klepton's MoltenVR fork loads it to
   run Quest apps.
 
 ## Privacy
@@ -328,33 +345,12 @@ make open                          # builds Halliday.app and opens it (on the he
 | `make openxr` | The OpenXR runtime and its manifest |
 | `make klepton` | Klepton's runner for Quest apps, with the libraries it needs copied into the app (`brew install pkgconf sdl3 vulkan-headers molten-vk`) |
 | `make unzl` | The unpacker for Quest apps' packed downloads (OpenZL, Zstandard, xz) |
+| `make vr-modules` / `make vr-package` | The Windows OpenXR runtime, its router and the native modules (LLVM-MinGW and Vulkan headers: `HALLIDAY_MINGW_BIN`, `VULKAN_SDK`), then the app with them inside |
 | `make release` / `make dmg` / `make notarize` | A Developer ID signed app, its disk image, and Apple's notarization (`tools/notarize.sh` says how to store the credentials) |
 
 Halliday asks for **Screen Recording** (to show Mac windows in VR) and **Accessibility** (to move
 them and send them the mouse and keyboard). [PRIVACY.md](PRIVACY.md) says why each permission is
 needed.
-
-### Desktop VR additions
-
-CrossOver libraries and manually imported executables can use Halliday's Windows
-OpenXR runtime (D3D11/D3D12/Vulkan) or its OpenVR runtime. Native OpenXR clients
-can use Metal or Vulkan. `make vr-modules` builds the optional public-source
-modules; `make vr-package` adds them to the ordinary app without installing it.
-
-Game image settings provide FSR 1 render scaling, independent RCAS sharpening,
-and separate horizontal/vertical outer FOV crop. Crop changes apply to the next
-game session and preserve retained source-pixel density. Display settings offer
-live 90/120 Hz and Off/Half/Auto game cadence. Image-only Spacewarp and the
-performance HUD are optional; system game audio uses ScreenCaptureKit.
-
-See [runtime contracts](docs/native-runtime.md),
-[launch and routing](docs/host-launch-and-routing.md),
-[game image](docs/game-image.md), [FOV crop](docs/game-view-geometry.md),
-[cadence](docs/automatic-half-rate.md),
-[frame reconstruction](docs/game-spacewarp.md),
-[controller tracking](docs/sense-tracking.md),
-[LED synchronization and contacts](docs/sense-led-feedback-and-touch.md),
-[audio](docs/system-game-audio.md), and [HUD metrics](docs/performance-hud.md).
 
 ### Working on Halliday
 
@@ -363,7 +359,13 @@ it, and the project's rules (privacy, performance, the input tap's safety). It i
 coding agents and people alike. [docs/PLAN.md](docs/PLAN.md) has the architecture and the
 hardware facts, [docs/ROADMAP.md](docs/ROADMAP.md) the workstreams with what was measured and
 decided, [docs/ui.md](docs/ui.md) the interface's rules, and [docs/research/](docs/research/) the
-investigations behind the bigger choices. Run `make lint test smoke` before sending a change.
+investigations behind the bigger choices. The game features have notes of their own:
+[runtimes](docs/native-runtime.md), [launching and routing](docs/host-launch-and-routing.md),
+[game image](docs/game-image.md), [field-of-view crop](docs/game-view-geometry.md),
+[cadence](docs/automatic-half-rate.md), [Spacewarp](docs/game-spacewarp.md),
+[controller tracking](docs/sense-tracking.md),
+[LED timing and touch](docs/sense-led-feedback-and-touch.md),
+[game audio](docs/system-game-audio.md) and the [performance overlay](docs/performance-hud.md). Run `make lint test smoke` before sending a change.
 
 ### Without a headset
 
