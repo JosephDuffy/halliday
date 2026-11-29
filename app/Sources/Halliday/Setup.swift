@@ -391,7 +391,7 @@ struct SetupQuietStyle: ButtonStyle {
 // MARK: - Drawings (design canvas board 18: original line drawings, for orientation)
 
 /// Halliday's mark: the app's own icon (AppIcon.icns in the bundle, rendered from
-/// AppIcon.icon), so onboarding shows exactly what the Dock and Finder show. The icon has
+/// app/Resources/icon/), so onboarding shows exactly what the Dock and Finder show. The icon has
 /// macOS's usual margin around its tile: give it a frame a fifth larger than the tile.
 struct HallidayMark: View {
     private static let icon: NSImage = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
