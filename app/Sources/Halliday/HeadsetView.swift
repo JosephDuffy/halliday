@@ -47,10 +47,22 @@ final class HeadsetView: NSView {
 
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
+    /// The window the layer is shown in (see `viewDidMoveToWindow`).
+    private weak var layerWindow: NSWindow?
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         renderer.displayPulseDriver.stopClock()
         renderer.retirePresentation()
+        // A Metal layer moved into another window (the preview window to the headset's, when the
+        // headset arrives after launch or desktop mode ends) kept presenting the old way: macOS
+        // reported none of its frames as shown (no measured phase, so poses predicted from the
+        // wrong moment) and they reached the panel about 10 ms later than from a launch on the
+        // headset. A fresh layer in each new window presents directly.
+        if let window, let previous = layerWindow, previous !== window {
+            layer = makeBackingLayer()
+        }
+        if window != nil { layerWindow = window }
         link?.invalidate()
         timer?.cancel()
         if let cvLink { CVDisplayLinkStop(cvLink); self.cvLink = nil; pacer?.stop(); pacer = nil }

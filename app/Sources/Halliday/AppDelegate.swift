@@ -380,6 +380,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MouseOwnerDelegate {
                 log("[display] test headset plugged in (\(Int(hz)) Hz)")
             }
         }
+        if let i = launchArgs.firstIndex(of: "--look-for-headset-at"), i + 1 < launchArgs.count, let delay = Double(launchArgs[i + 1]) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                log("[display] looking for the headset (--look-for-headset-at): \(self?.lookForHeadset(asked: true) ?? "")")
+            }
+        }
         if let i = launchArgs.firstIndex(of: "--test-headset"), i + 1 < launchArgs.count, let hz = Double(launchArgs[i + 1]) {
             testHeadset = VirtualDisplay(name: "Halliday Test Headset", size: headsetPanelPixels, hiDPI: false, refreshRate: hz, serial: 3)
             let end = Date().addingTimeInterval(4)
@@ -389,7 +394,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MouseOwnerDelegate {
             log("[display] test headset display at \(Int(testHeadset?.actualRefreshRate ?? 0)) Hz")
         }
         // Debug: --ignore-headset-at-launch starts on the Mac's screen even with the headset
-        // there, as if it were plugged in afterwards (`lookForHeadset` takes it on later).
+        // there, as if it were plugged in afterwards (`lookForHeadset` takes it on later: the
+        // companion's "Look for the headset", or --look-for-headset-at SECONDS).
         let headsetScreen = launchArgs.contains("--ignore-headset-at-launch") || launchArgs.contains("--ignore-headset") ? nil : NSScreen.screens.first { screen in
             screen.convertRectToBacking(screen.frame).size == headsetPanelPixels
         }
