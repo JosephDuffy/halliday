@@ -4077,6 +4077,82 @@ if !open, passthroughForVideo {
             m.onDesktopMode = { [weak self] on in self?.setDesktopMode(on) }
             m.onLookForHeadset = { [weak self] in self?.lookForHeadset(asked: true) ?? "" }
             m.onRefreshRate = { [weak self] hz in self?.requestHeadsetRefresh(hz) }
+            // The app's ordinary quit: a running game is asked to quit, windows go back.
+            m.onQuit = { NSApp.terminate(nil) }
+            m.readFrame = { [weak self] in self?.frameFacts ?? CompanionFrame() }
+            m.readGames = {
+                let library = GameLibrary.shared
+                let games = library.games.filter { $0.quest == nil }.map { g -> CompanionGame in
+                    var status = g.status.label
+                    if case .stopped(let why) = g.status { status += ": \(why)" }
+                    var setUp: Bool? = switch g.status {
+                    case .ready, .stopped: true
+                    case .notSetUp, .changed, .update: false
+                    case .firstLaunch: nil
+                    }
+                    let canPlay: Bool = switch g.status { case .ready, .stopped: true; default: false }
+                    if g.isCrossOver, g.status == .changed { setUp = true }
+                    return CompanionGame(id: g.id, name: g.name, status: status, source: g.sourceLabel, canPlay: canPlay, setUp: setUp)
+                }
+                return CompanionGameLibrary(games: games, hasGameHub: library.hasGameHub,
+                    crossOverInstallations: library.crossOverInstallations,
+                    selectedCrossOverPath: library.selectedCrossOverInstallation?.applicationURL.path ?? "")
+            }
+            m.onGame = { [weak self] id, setUp in
+                let library = GameLibrary.shared
+                guard let game = library.games.first(where: { $0.id == id }) else { return }
+                if !setUp { self?.undoWindowsGame(game); return }
+                self?.setUpWindowsGame(game)
+            }
+            m.onPlayGame = { [weak self] id in
+                guard let game = GameLibrary.shared.games.first(where: { $0.id == id }) else { return }
+                self?.play(game)
+            }
+            m.onChooseCrossOver = { [weak self] path in
+                GameLibrary.shared.selectedCrossOverPath = path
+                self?.companion?.model.refresh()
+            }
+            m.onOpenCrossOver = {
+                guard let app = GameLibrary.shared.selectedCrossOverInstallation else { return }
+                NSWorkspace.shared.open(app.applicationURL)
+            }
+            m.onRefreshGames = { GameLibrary.shared.refresh() }
+            m.onImportWindowsGame = { [weak self] in self?.importWindowsGame() }
+            m.onWindowsOpenXRPreview = { [weak self] on in
+                WindowsOpenXRSupport.enabled = on
+                self?.companion?.model.windowsOpenXRPreview = on
+                self?.refreshConfiguredWindowsRuntimes()
+            }
+            m.onWindowsOpenXRBackend = { [weak self] backend in
+                WindowsOpenXRSupport.backend = backend
+                self?.companion?.model.windowsOpenXRBackend = backend
+                self?.refreshConfiguredWindowsRuntimes()
+            }
+            m.onOpenGameHub = {
+                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.gamemac.www") ?? URL(fileURLWithPath: "/Applications/GameHub.app")
+                NSWorkspace.shared.open(url)
+            }
+            m.readWindows = { [weak self] in
+                guard let self, let wm = self.windowManager, let found = await wm.candidates() else { return [] }
+                self.companionCandidates = Dictionary(found.map { (UInt32($0.window.windowID), $0) }, uniquingKeysWith: { a, _ in a })
+                return found.map { c in
+                    let hint: String? = switch c.state {
+                    case .minimized: "minimized"
+                    case .fullScreen: "full screen"
+                    case .otherSpace: "in another Space: it can't be brought in from there"
+                    case .inVR, .ready: nil
+                    }
+                    return CompanionMacWindow(id: UInt32(c.window.windowID), app: c.appName, title: c.title, inVR: c.state == .inVR, hint: hint)
+                }
+            }
+            m.onWindow = { [weak self] id, bring in
+                guard let self, let wm = self.windowManager else { return }
+                if !bring {
+                    wm.sendBack(CGWindowID(id))
+                } else if let c = self.companionCandidates[id], await wm.bring(c) == false {
+                    self.companion?.model.notice = "Couldn't bring \(c.appName)'s window into VR"
+                }
+            }
             m.onPrediction = { [weak self] ms in
                 self?.view?.lookaheadTrimNs = Int64(ms) * 1_000_000
                 self?.companion?.model.refresh()
