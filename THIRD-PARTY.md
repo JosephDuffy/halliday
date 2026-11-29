@@ -259,3 +259,10 @@ The x86-64 stack probe `__chkstk` in `core/halliday-vrclient/src/lib.rs` follows
 https://github.com/nlohmann/json (3.11.3, MIT, copyright Niels Lohmann).
 The automatic Windows VR routers use its JSON parser. Its notice is retained in
 `windows-openxr/router/LICENSE-nlohmann-json` and the Preview bundle's Licenses.
+
+## macvdmtool's AppleHPMLib.h
+
+https://github.com/AsahiLinux/macvdmtool (copyright 2019 osy86, Apache License 2.0).
+`docs/research/direct-usb-c/AppleHPMLib.h`, the header of Apple's private USB-C controller
+interface, is used by the read-only research tool beside it; it is not part of the app. Its
+notice is kept in the file.

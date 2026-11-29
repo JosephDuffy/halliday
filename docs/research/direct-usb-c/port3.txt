@@ -1,0 +1,12 @@
+# Port 3's PD controller (CD3217), the registers direct-usb-c.md reads. The rest of the dump,
+# which held this unit's unique ID and other per-device blobs, is left out.
+service AppleHPMARMI2C RID 1
+service AppleHPMARMI2C RID 0
+service AppleHPMARMI2C RID 5
+service AppleHPMARMI2C RID 2
+2f [64]: 43 44 33 32 31 37 20 20 20 48 57 30 30 32 32 20 46 57 30 30 33 2e 30 32 37 2e 30 30 20 52 41 43 45 32 2d 4a 34 31 34 50 32 20 20 20 20 20 20 20 20 20 20 00 28 00 00 00 17 32 cd 00 00 00 30   |CD3217   HW0022 FW003.027.00 RACE2-J414P2          .(....2....0|
+31 [53]: 02 2c 91 01 14 7d c0 03   |.,...}..|
+32 [49]: 00 01 00 2c 91 01 3e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 96 90 01 2e   |...,..>..............................|
+35 [18]: 2c b1 84 17 2c 91 01 2f bc 06   |,...,../..|
+48 [25]: 44 4c 05 60 6c 00 00 00 00 02 01 de 0c 39 00 20 11   |DL.`l........9. .|
+58 [37]: 03 01 00 00 00 1a 00 00 00 06 08 00 00 05 0c   |...............|

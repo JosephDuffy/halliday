@@ -356,6 +356,15 @@ See [runtime contracts](docs/native-runtime.md),
 [LED synchronization and contacts](docs/sense-led-feedback-and-touch.md),
 [audio](docs/system-game-audio.md), and [HUD metrics](docs/performance-hud.md).
 
+### Working on Halliday
+
+[CLAUDE.md](CLAUDE.md) is the map of the code: where everything is, how to build, test and debug
+it, and the project's rules (privacy, performance, the input tap's safety). It is written for
+coding agents and people alike. [docs/PLAN.md](docs/PLAN.md) has the architecture and the
+hardware facts, [docs/ROADMAP.md](docs/ROADMAP.md) the workstreams with what was measured and
+decided, [docs/ui.md](docs/ui.md) the interface's rules, and [docs/research/](docs/research/) the
+investigations behind the bigger choices. Run `make lint test smoke` before sending a change.
+
 ### Without a headset
 
 With no headset connected, Halliday opens in a window on the Mac's screen: the mouse is your head,

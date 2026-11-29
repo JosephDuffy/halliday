@@ -18,14 +18,5 @@
 .DS_Store
 __pycache__/
 
-# Development documents: local only, never published (plans, roadmap, design rules, research,
-# notes from hardware sessions, guidance for coding agents). Public documentation is README.md,
-# PRIVACY.md, THIRD-PARTY.md and docs/extensions.md.
-/CLAUDE.md
-/docs/ROADMAP.md
-/docs/PLAN.md
-/docs/ui.md
-/docs/first-hardware-session.md
-/docs/upstream-issues.md
-/docs/COMFORT.md
-/docs/research/
+# A machine's own working notes for Claude Code (CLAUDE.md is the public one)
+/CLAUDE.local.md
